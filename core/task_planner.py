@@ -7,6 +7,7 @@ import re
 import ast
 import json
 import time
+import uuid
 import shutil
 import asyncio
 import logging
@@ -49,6 +50,7 @@ class ExecutionPlan:
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
     final_audit: str = ""
+    planning_error: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -65,7 +67,8 @@ class ExecutionPlan:
             status=data.get("status", "pending"),
             created_at=data.get("created_at", datetime.now().isoformat()),
             updated_at=data.get("updated_at", datetime.now().isoformat()),
-            final_audit=data.get("final_audit", "")
+            final_audit=data.get("final_audit", ""),
+            planning_error=data.get("planning_error", ""),
         )
 
     def get_step(self, step_id: str) -> Optional[SubtaskStep]:
@@ -100,18 +103,22 @@ class PlanStorage:
         plan.updated_at = datetime.now().isoformat()
         plan_file = cls.get_plan_path(workspace_dir)
         plan_file.parent.mkdir(parents=True, exist_ok=True)
-        tmp_file = plan_file.with_suffix(f".tmp_{int(time.time() * 1000)}")
+        tmp_file = plan_file.with_name(f"{plan_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         try:
             with open(tmp_file, "w", encoding="utf-8") as f:
                 json.dump(plan.to_dict(), f, indent=2, ensure_ascii=False)
-            shutil.move(str(tmp_file), str(plan_file))
+            os.replace(tmp_file, plan_file)
             logger.debug(f"[PlanStorage] Checkpoint saved: {plan_file} ({plan.status})")
             return plan_file
         except Exception as e:
-            if tmp_file.exists():
-                tmp_file.unlink(missing_ok=True)
             logger.error(f"[PlanStorage] Failed to save plan: {e}")
             raise
+        finally:
+            if tmp_file.exists():
+                try:
+                    tmp_file.unlink()
+                except Exception:
+                    pass
 
     @classmethod
     def load_plan(cls, workspace_dir: Path) -> Optional[ExecutionPlan]:
@@ -242,21 +249,26 @@ class TaskPlanner:
         )
 
         plan_data = None
+        planning_error = ""
         if orchestrator:
             try:
                 raw_resp = await orchestrator.query(prompt, architect_model, inject_signature=False)
                 # Extract JSON block
-                clean_json = raw_resp.strip()
+                clean_json = (raw_resp or "").strip()
                 if "```json" in clean_json:
                     clean_json = clean_json.split("```json")[1].split("```")[0].strip()
                 elif "```" in clean_json:
                     clean_json = clean_json.split("```")[1].split("```")[0].strip()
                 plan_data = json.loads(clean_json)
             except Exception as e:
-                logger.warning(f"[TaskPlanner] Architect response parsing failed ({e}). Using robust fallback DAG.")
+                planning_error = f"Architect response parsing failed ({type(e).__name__}): {e}"
+                logger.error(f"[TaskPlanner] {planning_error}. Recording fallback DAG notice.")
 
-        # Fallback DAG construction if parsing failed or orchestrator was None
+        # Explicit fallback DAG construction when parsing failed or orchestrator omitted
         if not plan_data or "steps" not in plan_data or not plan_data["steps"]:
+            if not planning_error:
+                planning_error = "Architect returned empty plan or orchestrator unavailable."
+                logger.warning(f"[TaskPlanner] {planning_error}")
             plan_data = cls._generate_fallback_dag(goal, project_tree)
 
         steps = []
@@ -278,10 +290,11 @@ class TaskPlanner:
             goal=goal,
             steps=sorted_steps,
             workspace_dir=str(workspace_dir.resolve()),
-            status="in_progress"
+            status="in_progress",
+            planning_error=planning_error,
         )
 
-        PlanStorage.save_plan(plan, workspace_dir)
+        await asyncio.to_thread(PlanStorage.save_plan, plan, workspace_dir)
         return plan
 
     @classmethod
@@ -411,31 +424,62 @@ class StepExecutor:
         """
         step.status = "in_progress"
         step.attempts = 0
-        PlanStorage.save_plan(plan, workspace_dir)
+        await asyncio.to_thread(PlanStorage.save_plan, plan, workspace_dir)
 
-        # 1. Back up all target files before any modification
-        backups: Dict[str, Path] = {}
-        for rel_file in step.target_files:
-            abs_file = workspace_dir / rel_file
-            bak = history_manager.record_backup("task_planner", abs_file)
-            backups[rel_file] = bak
+        # 1. Back up all target files before any modification (off event loop)
+        def _backup_targets() -> Dict[str, Path]:
+            result: Dict[str, Path] = {}
+            for rel_file in step.target_files:
+                abs_file = workspace_dir / rel_file
+                result[rel_file] = history_manager.record_backup("task_planner", abs_file)
+            return result
+
+        backups: Dict[str, Path] = await asyncio.to_thread(_backup_targets)
+
+        def _read_target_contents() -> Dict[str, str]:
+            contents: Dict[str, str] = {}
+            for rel_file in step.target_files:
+                abs_file = workspace_dir / rel_file
+                if abs_file.exists():
+                    try:
+                        contents[rel_file] = abs_file.read_text(encoding="utf-8")[:4000]
+                    except Exception:
+                        contents[rel_file] = ""
+                else:
+                    contents[rel_file] = "(New file to create)"
+            return contents
+
+        def _write_and_verify(extracted_map: Dict[str, str]) -> Tuple[bool, str]:
+            for rel_file, code_str in extracted_map.items():
+                abs_file = workspace_dir / rel_file
+                abs_file.parent.mkdir(parents=True, exist_ok=True)
+                abs_file.write_text(code_str, encoding="utf-8")
+
+                syntax_ok, syntax_err = cls.verify_ast_syntax(abs_file, code_str)
+                if not syntax_ok:
+                    return False, f"Syntax Gate Failed: {syntax_err}"
+            return True, ""
+
+        def _restore_backups() -> None:
+            for rel_file, bak_path in backups.items():
+                abs_file = workspace_dir / rel_file
+                if bak_path.exists():
+                    try:
+                        content = bak_path.read_text(encoding="utf-8")
+                        if content == "__FILE_DID_NOT_EXIST__":
+                            abs_file.unlink(missing_ok=True)
+                        else:
+                            shutil.copy2(bak_path, abs_file)
+                    except Exception as e:
+                        logger.error(f"[StepExecutor] Rollback error for {abs_file}: {e}")
 
         last_error = ""
 
         for attempt in range(1, max_attempts + 1):
             step.attempts = attempt
 
-            # Read current content of target files (if any)
-            target_contents = {}
-            for rel_file in step.target_files:
-                abs_file = workspace_dir / rel_file
-                if abs_file.exists():
-                    try:
-                        target_contents[rel_file] = abs_file.read_text(encoding="utf-8")[:4000]
-                    except Exception:
-                        target_contents[rel_file] = ""
-                else:
-                    target_contents[rel_file] = "(New file to create)"
+            # Read current content of target files (off event loop)
+            target_contents = await asyncio.to_thread(_read_target_contents)
 
             files_context = "\n\n".join(
                 f"--- FILE: {rf} ---\n{content}" for rf, content in target_contents.items()
@@ -465,14 +509,25 @@ class StepExecutor:
                 f"Only output the code blocks."
             )
 
-            # Query local worker (or orchestrator)
-            response_code = ""
-            if orchestrator:
-                try:
-                    response_code = await orchestrator.query(coder_prompt, executor_model, inject_signature=False)
-                except Exception as e:
-                    logger.warning(f"[StepExecutor] Local coder query error ({e}). Using mock/fallback.")
-                    response_code = ""
+            # Query local worker (or orchestrator) without masking exceptions
+            if not orchestrator:
+                last_error = "Orchestrator instance is required to execute step."
+                step.error_log = last_error
+                logger.error(f"[StepExecutor] {last_error}")
+                continue
+
+            try:
+                response_code = await orchestrator.query(coder_prompt, executor_model, inject_signature=False)
+            except Exception as e:
+                last_error = f"Coder query error ({type(e).__name__}): {e}"
+                step.error_log = last_error
+                logger.error(f"[StepExecutor] {last_error}")
+                continue
+
+            if not response_code or not response_code.strip():
+                last_error = "Model returned empty response."
+                step.error_log = last_error
+                continue
 
             extracted = cls._extract_files_from_response(
                 response_code,
@@ -484,21 +539,11 @@ class StepExecutor:
                 step.error_log = last_error
                 continue
 
-            # Write files to disk and verify Gate 1: AST / Syntax
-            ast_failed = False
-            for rel_file, code_str in extracted.items():
-                abs_file = workspace_dir / rel_file
-                abs_file.parent.mkdir(parents=True, exist_ok=True)
-                abs_file.write_text(code_str, encoding="utf-8")
-
-                syntax_ok, syntax_err = cls.verify_ast_syntax(abs_file, code_str)
-                if not syntax_ok:
-                    ast_failed = True
-                    last_error = f"Syntax Gate Failed: {syntax_err}"
-                    step.error_log = last_error
-                    break
-
-            if ast_failed:
+            # Write files to disk and verify Gate 1: AST / Syntax (off event loop)
+            ast_ok, ast_err = await asyncio.to_thread(_write_and_verify, extracted)
+            if not ast_ok:
+                last_error = ast_err
+                step.error_log = last_error
                 continue
 
             # Gate 2: verification_cmd execution
@@ -512,26 +557,16 @@ class StepExecutor:
             # If both gates passed!
             step.status = "completed"
             step.error_log = ""
-            PlanStorage.save_plan(plan, workspace_dir)
+            await asyncio.to_thread(PlanStorage.save_plan, plan, workspace_dir)
             logger.info(f"[StepExecutor] Step {step.id} ('{step.title}') completed successfully on attempt {attempt}.")
             return True
 
-        # All attempts failed -> Rollback from backup!
+        # All attempts failed -> Rollback from backup (off event loop)!
         logger.warning(f"[StepExecutor] Step {step.id} failed after {max_attempts} attempts. Rolling back files...")
-        for rel_file, bak_path in backups.items():
-            abs_file = workspace_dir / rel_file
-            if bak_path.exists():
-                try:
-                    content = bak_path.read_text(encoding="utf-8")
-                    if content == "__FILE_DID_NOT_EXIST__":
-                        abs_file.unlink(missing_ok=True)
-                    else:
-                        shutil.copy2(bak_path, abs_file)
-                except Exception as e:
-                    logger.error(f"[StepExecutor] Rollback error for {abs_file}: {e}")
+        await asyncio.to_thread(_restore_backups)
 
         step.status = "failed"
-        PlanStorage.save_plan(plan, workspace_dir)
+        await asyncio.to_thread(PlanStorage.save_plan, plan, workspace_dir)
         return False
 
 

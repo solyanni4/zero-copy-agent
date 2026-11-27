@@ -4,12 +4,12 @@ Launches an interactive Chromium/Chrome window with anti-bot evasion and auto-pr
 """
 import argparse
 import os
-import socket
 import sys
 import time
 import logging
 from pathlib import Path
 from core.config import config
+from core.providers import resolve_http_proxy
 
 PROVIDER_URLS = {
     "gemini": "https://gemini.google.com/app",
@@ -19,24 +19,6 @@ PROVIDER_URLS = {
     "qwen": "https://chat.qwen.ai",
     "grok": "https://grok.com"
 }
-
-def detect_proxy():
-    # 1. Environment variables
-    env_proxy = os.environ.get("HTTPS_PROXY") or os.environ.get("HTTP_PROXY") or os.environ.get("ALL_PROXY")
-    if env_proxy:
-        return env_proxy
-    # 2. Local gateway auto-detection (localhost:7890 / 127.0.0.1:7890)
-    for host in ("127.0.0.1", "localhost"):
-        try:
-            s = socket.socket()
-            s.settimeout(0.2)
-            if s.connect_ex((host, 7890)) == 0:
-                s.close()
-                return f"http://{host}:7890"
-            s.close()
-        except Exception:
-            pass
-    return None
 
 def authenticate(provider: str, account_id: str = None):
     url = PROVIDER_URLS.get(provider.lower())
@@ -64,7 +46,7 @@ def authenticate(provider: str, account_id: str = None):
     profile_dir = (get_runtime_cwd() / "browser_profiles" / account_id).resolve()
     profile_dir.mkdir(parents=True, exist_ok=True)
 
-    proxy_server = detect_proxy()
+    proxy_server = resolve_http_proxy("auto", target_url=url)
 
     print(f"\n=======================================================")
     print(f"  [ZCA] zero-copy-agent Authentication Assistant")
@@ -179,7 +161,7 @@ def authenticate_desktop(provider: str, account_id: str = None):
     # Release any lingering zombie Chrome/Edge processes holding this profile
     kill_zombie_browser_processes(profile_dir)
 
-    proxy_server = detect_proxy()
+    proxy_server = resolve_http_proxy("auto", target_url=url)
     proxy_cfg = {"server": proxy_server} if proxy_server else None
 
     logging.info(f"[Auth Assistant] Запуск браузера для {prov.upper()} (account: {account_id}) по адресу {url} (profile: {profile_dir})...")

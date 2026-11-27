@@ -76,9 +76,10 @@ def clean_uninstall_system(keep_backups: bool = False, orchestrator_instance: An
 
     # 5. Remove local subscriptions.yaml, database caches and logs in working directory
     try:
+        from core.config import get_runtime_cwd
         sub_paths = [
             Path.cwd() / "subscriptions.yaml",
-            Path(__file__).resolve().parent.parent / "subscriptions.yaml",
+            get_runtime_cwd() / "subscriptions.yaml",
             Path.home() / ".zero-copy-agent" / "subscriptions.yaml"
         ]
         for sp in sub_paths:
@@ -88,17 +89,13 @@ def clean_uninstall_system(keep_backups: bool = False, orchestrator_instance: An
     except Exception as e:
         logger.debug(f"Error removing subscriptions: {e}")
 
-    # 6. Wipe in-memory orchestrator subscriptions
+    # 6. Wipe in-memory pool / QuotaMesh caches
     try:
-        if orchestrator_instance and hasattr(orchestrator_instance, "subscriptions"):
-            orchestrator_instance.subscriptions.accounts = []
-            steps_executed.append("Очищен каталог моделей в оперативной памяти")
-        else:
-            from core.mesh import mesh
-            mesh.clear()
-            steps_executed.append("Очищен пул моделей в оперативной памяти")
-    except Exception:
-        pass
+        from core.mesh import mesh
+        mesh.clear()
+        steps_executed.append("Очищен пул моделей в оперативной памяти")
+    except Exception as e:
+        logger.warning(f"Error clearing mesh pool: {e}")
 
     return {
         "status": "ok" if not errors else "partial",

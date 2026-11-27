@@ -5,7 +5,9 @@ populates newly discovered models, and performs atomic file operations with .bak
 """
 
 import os
+import re
 import sys
+import uuid
 import yaml
 import shutil
 import logging
@@ -15,7 +17,7 @@ from typing import Dict, Any, List, Optional, Tuple, Set
 from pydantic import BaseModel, Field
 
 from core.attribution import get_display_name
-from core.config import get_runtime_cwd
+from core.config import get_data_dir, get_runtime_cwd
 
 logger = logging.getLogger("zcao.healer")
 
@@ -32,7 +34,25 @@ MODEL_MIGRATIONS: Dict[str, str] = {
 }
 
 DEFAULT_PROVIDER_MODELS: Dict[str, List[str]] = {
-    "gemini": ["gemini-advanced", "gemini-4-neon", "gemini-2.5-flash"],
+    "gemini": [
+        "gemini-advanced",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-3.8-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+    ],
+    "google": [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-3.8-flash",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+    ],
     "chatgpt": ["gpt-4o", "gpt-4o-mini", "chatgpt-plus"],
     "claude": ["claude-3-7-sonnet", "claude-pro"],
     "deepseek": ["deepseek-chat", "deepseek-reasoner"],
@@ -53,12 +73,17 @@ class SubscriptionModel(BaseModel):
 
 class AccountSubscription(BaseModel):
     id: str
-    provider: str  # "gemini" | "chatgpt" | "claude" | "deepseek" | "qwen" | "grok" | "ollama" | "mock"
+    provider: str  # "gemini" | "chatgpt" | "claude" | "deepseek" | "qwen" | "grok" | "ollama" | "mock" | custom name
+    name: Optional[str] = None
+    protocol: Optional[str] = None  # "openai_compatible" | "anthropic" | "gemini"
     auth_type: str = "browser_session"  # "api_key" | "browser_session" | "local"
     status: str = "active"  # "active" | "expired" | "disabled"
     alias: Optional[str] = None
     api_key: Optional[str] = None
+    secure_1psid: Optional[str] = None
+    secure_1psidts: Optional[str] = None
     base_url: Optional[str] = None
+    proxy: Optional[str] = "auto"  # "direct" | "auto" | proxy URL
     profile_dir: Optional[str] = None
     models: List[SubscriptionModel] = Field(default_factory=list)
 
@@ -78,7 +103,12 @@ class ConfigHealer:
     """Manages schema validation, self-healing, and atomic persistence for subscriptions."""
 
     def __init__(self, target_path: Optional[Path] = None):
-        self.target_path = target_path or (get_runtime_cwd() / "subscriptions.yaml")
+        if target_path is not None:
+            self.target_path = target_path
+        elif os.getenv("ZCA_DATA_DIR", "").strip():
+            self.target_path = get_data_dir() / "subscriptions.yaml"
+        else:
+            self.target_path = get_runtime_cwd() / "subscriptions.yaml"
 
     def load_or_create(self) -> Tuple[SubscriptionsConfig, List[str]]:
         """Loads subscriptions.yaml or creates default starter schema if missing."""
@@ -187,6 +217,19 @@ class ConfigHealer:
             provider = str(acc.get("provider", "mock")).lower()
             acc["provider"] = provider
 
+            from core.providers import (
+                normalize_protocol,
+                is_google_provider_context,
+                normalize_google_model_id,
+                is_relevant_google_model,
+                filter_google_models,
+            )
+
+            if acc.get("auth_type") == "api_key" and not acc.get("protocol"):
+                acc["protocol"] = normalize_protocol(None, provider=provider, base_url=acc.get("base_url"))
+
+            is_google_acc = is_google_provider_context(acc.get("protocol"), provider, acc.get("base_url"))
+
             if acc.get("auth_type") == "browser_session":
                 if not acc.get("profile_dir"):
                     acc["profile_dir"] = f"browser_profiles/{acc_id}"
@@ -210,6 +253,17 @@ class ConfigHealer:
                 mid = str(m.get("id", "")).strip()
                 if not mid:
                     continue
+
+                # Normalize Google 'models/' prefix and drop non-chat models (tts/audio/embedding/lyria/etc.)
+                if is_google_acc or mid.lower().startswith("models/"):
+                    norm_mid = normalize_google_model_id(mid)
+                    if norm_mid != mid:
+                        fixes.append(f"Normalized model ID '{mid}' -> '{norm_mid}' in account '{acc_id}'")
+                        mid = norm_mid
+                        m["id"] = mid
+                    if not is_relevant_google_model(mid):
+                        fixes.append(f"Filtered irrelevant Google model '{mid}' in account '{acc_id}'")
+                        continue
 
                 # Migrate deprecated model IDs
                 if mid in MODEL_MIGRATIONS:
@@ -266,18 +320,31 @@ class ConfigHealer:
     def sync_discovered_models(
         self,
         provider: str,
-        active_model_ids: List[str]
+        active_model_ids: List[str],
+        account_id: Optional[str] = None
     ) -> List[str]:
         """
         Dynamically synchronizes newly discovered models into the config:
         - Appends new models with status='active'
+        - Normalizes & filters Google models (removes 'models/' prefix and non-chat zoo)
         - Marks removed models as status='expired' (never silently drops user models)
         """
+        from core.providers import (
+            is_google_provider_context,
+            normalize_google_model_id,
+            is_relevant_google_model,
+            filter_google_models,
+        )
+
         config, _ = self.load_or_create()
         modifications: List[str] = []
 
         # Find matching account
-        acc = next((a for a in config.accounts if a.provider == provider), None)
+        acc = None
+        if account_id:
+            acc = next((a for a in config.accounts if a.id == account_id), None)
+        if not acc:
+            acc = next((a for a in config.accounts if a.provider == provider), None)
         if not acc:
             # Create new account for discovered provider
             acc = AccountSubscription(
@@ -290,6 +357,32 @@ class ConfigHealer:
             )
             config.accounts.append(acc)
             modifications.append(f"Added new auto-discovered account for provider '{provider}'")
+
+        is_google_acc = is_google_provider_context(
+            getattr(acc, "protocol", None),
+            acc.provider,
+            getattr(acc, "base_url", None),
+        )
+        if is_google_acc:
+            active_model_ids = filter_google_models(active_model_ids)
+            cleaned_acc_models: List[SubscriptionModel] = []
+            seen_clean: Set[str] = set()
+            for m in acc.models:
+                norm_id = normalize_google_model_id(m.id)
+                if not is_relevant_google_model(norm_id):
+                    modifications.append(f"Removed irrelevant Google model '{m.id}' from '{acc.id}'")
+                    continue
+                if norm_id in seen_clean:
+                    modifications.append(f"Removed duplicate model '{m.id}' from '{acc.id}'")
+                    continue
+                if norm_id != m.id:
+                    modifications.append(f"Normalized model ID '{m.id}' -> '{norm_id}' in '{acc.id}'")
+                    m.id = norm_id
+                    if not m.display_name or m.display_name.startswith("models/"):
+                        m.display_name = get_display_name(norm_id)
+                seen_clean.add(norm_id)
+                cleaned_acc_models.append(m)
+            acc.models = cleaned_acc_models
 
         existing_ids = {m.id: m for m in acc.models}
         current_active_set = set(active_model_ids)
@@ -324,38 +417,44 @@ class ConfigHealer:
     def atomic_save(self, config: SubscriptionsConfig) -> HealingReport:
         """
         Saves SubscriptionsConfig atomically:
-        1. Writes to temporary file (.tmp)
+        1. Writes to unique temporary file (pid + uuid)
         2. Validates serialized YAML
-        3. Creates timestamped backup (.yaml.bak)
-        4. Replaces target file via os.replace
+        3. Creates backup (.yaml.bak)
+        4. Replaces target file via os.replace and cleans temp file in finally
         """
         self.target_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.target_path.with_suffix(".yaml.tmp")
+        tmp_path = self.target_path.with_name(f"{self.target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
         bak_path = self.target_path.with_suffix(".yaml.bak")
 
         data = config.model_dump() if hasattr(config, "model_dump") else config.dict()
         data["updated_at"] = datetime.now().isoformat()
 
-        # Step 1: Write to .tmp
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
-
-        # Step 2: Validate temp file parses cleanly
         try:
-            with open(tmp_path, "r", encoding="utf-8") as f:
-                reparsed = yaml.safe_load(f)
-            SubscriptionsConfig(**reparsed)
-        except Exception as e:
+            # Step 1: Write to unique .tmp
+            with open(tmp_path, "w", encoding="utf-8") as f:
+                yaml.dump(data, f, default_flow_style=False, allow_unicode=True, sort_keys=False)
+
+            # Step 2: Validate temp file parses cleanly
+            try:
+                with open(tmp_path, "r", encoding="utf-8") as f:
+                    reparsed = yaml.safe_load(f)
+                SubscriptionsConfig(**reparsed)
+            except Exception as e:
+                raise RuntimeError(f"Atomic validation failed for temp config: {e}")
+
+            # Step 3: Backup existing target if present
+            if self.target_path.exists():
+                shutil.copy2(self.target_path, bak_path)
+
+            # Step 4: Atomic replacement
+            os.replace(tmp_path, self.target_path)
+        finally:
             if tmp_path.exists():
-                tmp_path.unlink()
-            raise RuntimeError(f"Atomic validation failed for temp config: {e}")
+                try:
+                    tmp_path.unlink()
+                except Exception:
+                    pass
 
-        # Step 3: Backup existing target if present
-        if self.target_path.exists():
-            shutil.copy2(self.target_path, bak_path)
-
-        # Step 4: Atomic replacement
-        os.replace(tmp_path, self.target_path)
         if sys.platform != "win32":
             try:
                 os.chmod(self.target_path, 0o600)
@@ -371,87 +470,231 @@ class ConfigHealer:
         )
 
     def list_accounts_masked(self) -> List[Dict[str, Any]]:
-        """Returns all configured accounts with masked sensitive API keys."""
+        """Returns all configured accounts with masked sensitive API keys and live QuotaMesh telemetry."""
+        from core.mesh import mesh
         config, _ = self.load_or_create()
         results = []
         for acc in config.accounts:
             raw_key = acc.api_key or ""
-            if len(raw_key) > 8:
+            if acc.auth_type == "gemini_web_cookies" or acc.protocol == "gemini_web_cookies":
+                has_ts = bool(getattr(acc, "secure_1psidts", None))
+                masked = "Cookies: 1PSID + 1PSIDTS" if has_ts else ("Cookies: 1PSID" if getattr(acc, "secure_1psid", None) else "Cookies: не заданы")
+            elif len(raw_key) > 8:
                 masked = f"{raw_key[:4]}...{raw_key[-4:]}"
             elif raw_key:
                 masked = "***"
             else:
                 masked = "— (Веб-сессия / Локально)"
-            
+
+            tel = mesh.get_account_telemetry(acc.id) if hasattr(mesh, "get_account_telemetry") else {}
+
             results.append({
                 "id": acc.id,
                 "provider": acc.provider,
+                "name": acc.name or acc.alias or acc.id,
+                "protocol": acc.protocol or ("openai_compatible" if acc.auth_type == "api_key" else acc.auth_type),
                 "auth_type": acc.auth_type,
                 "status": acc.status,
-                "alias": acc.alias or acc.id,
+                "alias": acc.alias or acc.name or acc.id,
                 "api_key_masked": masked,
                 "base_url": acc.base_url,
+                "proxy": acc.proxy or "auto",
                 "profile_dir": acc.profile_dir or (f"browser_profiles/{acc.id}" if acc.auth_type == "browser_session" else None),
                 "models_count": len(acc.models),
-                "models": [m.id for m in acc.models]
+                "models": [m.id for m in acc.models],
+                "rpm_used": tel.get("rpm_used"),
+                "rpm_limit": tel.get("rpm_limit"),
+                "ewma_ms": tel.get("ewma_ms"),
             })
         return results
 
     def add_account_key(
         self,
-        provider: str,
-        api_key: str,
+        provider: Optional[str] = None,
+        api_key: str = "",
         alias: Optional[str] = None,
         base_url: Optional[str] = None,
-        models: Optional[List[str]] = None
+        models: Optional[List[str]] = None,
+        name: Optional[str] = None,
+        account_id: Optional[str] = None,
+        protocol: Optional[str] = None,
+        proxy: Optional[str] = "auto",
+        secure_1psid: Optional[str] = None,
+        secure_1psidts: Optional[str] = None,
     ) -> Tuple[AccountSubscription, List[str]]:
-        """Adds or updates an account with an API key and saves atomically."""
+        """Adds or updates an API account with arbitrary provider name, protocol, base_url, proxy, and models."""
+        from core.providers import (
+            normalize_protocol,
+            normalize_base_url,
+            API_PRESETS,
+            is_google_provider_context,
+            filter_google_models,
+        )
         config, modifications = self.load_or_create()
-        prov = provider.strip().lower()
-        key_clean = api_key.strip()
 
-        # Check if an account for this key already exists
-        existing = next((a for a in config.accounts if a.api_key == key_clean), None)
+        raw_name = (name or "").strip()
+        raw_prov = (provider or "").strip().lower()
+        explicit_id = (account_id or "").strip() or None
+
+        if (not raw_prov or raw_prov == "custom") and raw_name:
+            prov_src = raw_name.lower()
+        else:
+            prov_src = raw_prov or raw_name.lower() or (explicit_id.lower() if explicit_id else "custom")
+        prov = re.sub(r"[^a-z0-9_-]+", "-", prov_src).strip("-") or "custom"
+
+        key_clean = (api_key or "").strip()
+        psid_clean = (secure_1psid or "").strip() or None
+        psidts_clean = (secure_1psidts or "").strip() or None
+        clean_proto = normalize_protocol(protocol, provider=prov, base_url=base_url)
+        is_gemini_cookies = clean_proto == "gemini_web_cookies"
+        if is_gemini_cookies:
+            prov = "gemini-web"
+
+        raw_base = (base_url or "").strip()
+        if not is_gemini_cookies and (raw_base or prov in API_PRESETS):
+            clean_base = normalize_base_url(raw_base or None, protocol=clean_proto, provider=prov)
+        else:
+            clean_base = None
+
+        proxy_clean = (proxy or "auto").strip() if proxy is not None else "auto"
+
+        clean_models_input: List[str] = []
+        if models:
+            for item in models:
+                mid = str(item or "").strip()
+                if mid and mid not in clean_models_input:
+                    clean_models_input.append(mid)
+            if is_google_provider_context(clean_proto, prov, clean_base):
+                clean_models_input = filter_google_models(clean_models_input)
+
+        # Match by explicit account ID first, or same provider + key + base_url
+        existing = None
+        if explicit_id:
+            existing = next((a for a in config.accounts if a.id == explicit_id), None)
+        if not existing and key_clean:
+            existing = next(
+                (
+                    a for a in config.accounts
+                    if a.provider == prov
+                    and a.api_key == key_clean
+                    and (not clean_base or (a.base_url or "") == clean_base)
+                ),
+                None
+            )
+
         if existing:
             existing.status = "active"
+            existing.provider = prov
+            if raw_name:
+                existing.name = raw_name
             if alias:
                 existing.alias = alias
-            if base_url:
-                existing.base_url = base_url
-            if models:
+            existing.protocol = clean_proto
+            if is_gemini_cookies:
+                existing.auth_type = "gemini_web_cookies"
+                existing.api_key = None
+                if psid_clean:
+                    existing.secure_1psid = psid_clean
+                existing.secure_1psidts = psidts_clean
+            elif key_clean:
+                existing.api_key = key_clean
+            if clean_base:
+                existing.base_url = clean_base
+            if proxy is not None:
+                existing.proxy = proxy_clean
+            if clean_models_input:
                 existing.models = [
                     SubscriptionModel(id=mid, display_name=get_display_name(mid), status="active")
-                    for mid in models
+                    for mid in clean_models_input
                 ]
-            modifications.append(f"Обновлен существующий аккаунт '{existing.id}'")
+            modifications.append(f"Обновлен существующий аккаунт '{existing.id}' ({clean_proto})")
             target_acc = existing
         else:
-            acc_id = f"{prov}-{len([a for a in config.accounts if a.provider == prov]) + 1}"
-            m_list = models or DEFAULT_PROVIDER_MODELS.get(prov, [f"{prov}-default"])
-            models_objs = []
-            for mid in m_list:
-                models_objs.append(
-                    SubscriptionModel(
-                        id=mid,
-                        display_name=get_display_name(mid),
-                        status="active"
-                    )
+            existing_ids = {a.id for a in config.accounts}
+            if explicit_id and explicit_id not in existing_ids:
+                acc_id = explicit_id
+            elif raw_name and raw_name not in existing_ids:
+                acc_id = raw_name
+            elif prov not in existing_ids:
+                acc_id = prov
+            else:
+                idx = 1
+                while f"{prov}-{idx}" in existing_ids:
+                    idx += 1
+                acc_id = f"{prov}-{idx}"
+
+            preset_defaults = (["gemini-web"] if is_gemini_cookies else ((API_PRESETS.get(prov) or {}).get("default_models") or DEFAULT_PROVIDER_MODELS.get(prov) or []))
+            m_list = clean_models_input if clean_models_input else list(preset_defaults)
+            models_objs = [
+                SubscriptionModel(
+                    id=mid,
+                    display_name=get_display_name(mid),
+                    status="active"
                 )
+                for mid in m_list
+            ]
             target_acc = AccountSubscription(
                 id=acc_id,
                 provider=prov,
-                auth_type="api_key",
+                name=raw_name or acc_id,
+                protocol=clean_proto,
+                auth_type="gemini_web_cookies" if is_gemini_cookies else "api_key",
                 status="active",
-                alias=alias or f"{prov.capitalize()} Key ({acc_id})",
-                api_key=key_clean,
-                base_url=base_url,
+                alias=alias or raw_name or (f"Gemini Web Cookies ({acc_id})" if is_gemini_cookies else f"{prov.capitalize()} Key ({acc_id})"),
+                api_key=None if is_gemini_cookies else key_clean,
+                secure_1psid=psid_clean if is_gemini_cookies else None,
+                secure_1psidts=psidts_clean if is_gemini_cookies else None,
+                base_url=clean_base,
+                proxy=proxy_clean,
                 models=models_objs
             )
             config.accounts.append(target_acc)
-            modifications.append(f"Добавлен новый аккаунт '{acc_id}' для провайдера '{prov}'")
+            modifications.append(f"Добавлен новый аккаунт '{acc_id}' для провайдера '{prov}' ({clean_proto})")
 
         self.atomic_save(config)
         return target_acc, modifications
+
+    def find_active_gemini_web_cookies_account(self, model_id: str) -> Optional[AccountSubscription]:
+        """Finds an active Gemini Web (Cookies) account matching the requested model ID."""
+        if not model_id:
+            return None
+        config, _ = self.load_or_create()
+        target_low = model_id.strip().lower()
+        cookie_accs = [
+            a for a in config.accounts
+            if a.status == "active"
+            and (a.auth_type == "gemini_web_cookies" or a.protocol == "gemini_web_cookies")
+            and a.secure_1psid
+            and str(a.secure_1psid).strip()
+        ]
+        for acc in cookie_accs:
+            for m in acc.models:
+                if getattr(m, "status", "active") == "active" and m.id.strip().lower() == target_low:
+                    return acc
+        if target_low in ("gemini-web", "gemini-web-cookies") and cookie_accs:
+            return cookie_accs[0]
+        return None
+
+    def find_active_api_account_for_model(self, model_id: str) -> Optional[AccountSubscription]:
+        """Finds an active API-key account explicitly hosting the requested model ID."""
+        if not model_id:
+            return None
+        config, _ = self.load_or_create()
+        target_exact = model_id.strip()
+        target_low = target_exact.lower()
+        active_api = [
+            a for a in config.accounts
+            if a.status == "active" and a.auth_type == "api_key" and a.api_key and str(a.api_key).strip()
+        ]
+        for acc in active_api:
+            for m in acc.models:
+                if getattr(m, "status", "active") == "active" and m.id == target_exact:
+                    return acc
+        for acc in active_api:
+            for m in acc.models:
+                if getattr(m, "status", "active") == "active" and m.id.lower() == target_low:
+                    return acc
+        return None
 
     def register_web_session(
         self,

@@ -1,10 +1,10 @@
 /**
- * zero-copy-agent · v0.3.2 Production Operations Controller
- * Connected directly to FastAPI Sidecar Gateway & Native MCP Server
+ * zero-copy-agent · Classic Light UI Controller
+ * Connected directly to FastAPI Gateway, ActivityTracker SSE & QuotaMesh
  */
 
 // ------------------------------------------------------------------------
-// 1. Central Application State
+// 1. Central Application State (No hardcoded mock lists)
 // ------------------------------------------------------------------------
 const state = {
   activeView: 'orchestrator',
@@ -15,41 +15,64 @@ const state = {
   airGap: false,
   maxRework: 2,
   breakpointEnabled: false,
+  offloadingEnabled: false,
+  autoLaunchBrowser: true,
+  autoLaunchOllama: true,
+  gatewayPort: 8000,
+  detectedBrowser: null,
   pausedResumeCallback: null,
   isRunning: false,
+  abortController: null,
+  particleAnimId: null,
+  activeFlowPaths: [],
 
-  // Per-stage DAG config & live status
   dagStages: [
     { id: 'architect', label: '1. Архитектор', model: '', status: 'idle', fixed: false },
     { id: 'executor', label: '2. Исполнитель', model: '', status: 'idle', fixed: false },
-    { id: 'gate', label: '3. Local Hard Gate', model: 'py_compile + pytest', status: 'idle', fixed: true },
-    { id: 'audit', label: '4. Аудит Архитектора', model: '', status: 'idle', fixed: false },
+    { id: 'gate', label: '3. Local Hard Gate', model: 'python -m py_compile', status: 'idle', fixed: true },
+    { id: 'audit', label: '4. Аудит', model: '', status: 'idle', fixed: false },
   ],
 
-  // Session telemetry
   metrics: {
+    promptTokens: 0,
+    completionTokens: 0,
     tokensSaved: 0,
     actualProcessed: 0,
     costSaved: 0.0,
     dlpMasked: 0,
     reworkLoops: 0,
+    totalRequests: 0,
+  },
+  canvasFlow: {
+    stage: 'idle',
+    state: 'idle',
+    channel: null,
+    clearTimer: null,
   },
 
-  // Connected models list
   connectedModels: [],
-
-  // Accounts pool
   accounts: [],
-  discoveryDone: false,
-
-  // IDE Integrations
   ides: [],
   backups: [],
   ideTab: 'ui',
-
-  // Traces stream
-  traces: []
+  traces: [],
+  historyItems: [],
+  liveActivity: { status: 'IDLE' },
+  activityEvents: [],
+  hardware: null,
+  ollamaOnline: false,
+  ollamaModels: [],
+  traceDrawerOpen: false,
+  quotas: { by_account: {}, hidden_zero_quota_models: [] },
+  bridgeUsage: { status: 'unknown', windows: [], updated_at: null, rate_limited: false },
 };
+
+let _orchestrationRoleFallbacks = { planner: [], coder: [], reviewer: [] };
+let _orchestrationFullConfig = {};
+let _activityEventSource = null;
+let _webAuthPollTimer = null;
+let latestUpdateData = null;
+let updatePollTimer = null;
 
 const defaultCliCommands = [
   { cmd: 'zca integrate list', desc: 'Список обнаруженных сред разработки и их статусов' },
@@ -59,116 +82,219 @@ const defaultCliCommands = [
   { cmd: 'zca integrate print-config windsurf', desc: 'Вывести готовый JSON-сниппет MCP в stdout' },
 ];
 
-// ------------------------------------------------------------------------
-// 2. Navigation & Responsive Sidebar
-// ------------------------------------------------------------------------
-function switchView(viewId) {
-  state.activeView = viewId;
-  document.querySelectorAll('.view-pane').forEach(el => el.classList.add('hidden'));
-  const target = document.getElementById(`view-${viewId}`);
-  if (target) target.classList.remove('hidden');
+const JUNK_MODEL_RE = /(?:^|\/|:|-)(?:nomic-embed|text-embedding|embedding|tts|audio|imagen|lyria|robotics|veo|whisper|dall-e|moderation)(?:$|\/|:|-)/i;
 
-  document.querySelectorAll('.nav-item').forEach(btn => {
-    const active = btn.dataset.view === viewId;
-    btn.classList.toggle('bg-surface', active);
-    btn.classList.toggle('text-ink', active);
-    btn.classList.toggle('border-hairline', active);
-    btn.classList.toggle('text-muted', !active);
-    btn.classList.toggle('border-transparent', !active);
-    const icon = btn.querySelector('svg, i');
-    if (icon) {
-      icon.classList.toggle('text-cobalt', active);
-    }
-  });
-
-  if (viewId === 'models') fetchAccountsAndModels();
-  if (viewId === 'dlp') fetchDlpLogs();
-  if (viewId === 'ide') fetchIdeIntegrations();
-
-  toggleMobileSidebar(false);
+function isChatOrCodeModel(id) {
+  if (!id || typeof id !== 'string') return false;
+  const low = id.trim().toLowerCase();
+  if (!low || low === 'mock-test') return false;
+  return !JUNK_MODEL_RE.test(low);
 }
 
-function toggleMobileSidebar(open) {
-  const sb = document.getElementById('sidebar');
-  const bd = document.getElementById('sidebar-backdrop');
-  if (open) {
-    sb.classList.remove('-translate-x-full');
-    bd.classList.remove('hidden');
-  } else {
-    sb.classList.add('-translate-x-full');
-    bd.classList.add('hidden');
+// ------------------------------------------------------------------------
+// 2. Security & Formatting Helpers
+// ------------------------------------------------------------------------
+function escapeHtml(str) {
+  if (str === null || str === undefined) return '';
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function showToast(message, type = 'info') {
+  const container = document.getElementById('toast-container');
+  if (!container) return;
+  const toast = document.createElement('div');
+  toast.className = `toast ${type}`;
+  toast.innerHTML = `<span>${escapeHtml(message)}</span>`;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.style.opacity = '0';
+    toast.style.transform = 'translateX(12px)';
+    toast.style.transition = 'all 0.2s ease';
+    setTimeout(() => toast.remove(), 220);
+  }, 2800);
+}
+
+function showBanner(text, _iconName, colorClass) {
+  const banner = document.getElementById('status-banner');
+  const txt = document.getElementById('status-banner-text');
+  if (!banner || !txt) return;
+  txt.textContent = text;
+  txt.style.color = colorClass === 'text-crimson'
+    ? 'var(--accent-rose)'
+    : colorClass === 'text-emerald'
+      ? 'var(--accent-emerald-dark)'
+      : colorClass === 'text-amber'
+        ? 'var(--accent-amber)'
+        : 'var(--text-primary)';
+  banner.classList.remove('hidden');
+}
+
+function hideBanner() {
+  const banner = document.getElementById('status-banner');
+  if (banner) banner.classList.add('hidden');
+}
+
+async function copyPlainText(text) {
+  try {
+    if (navigator.clipboard && window.isSecureContext) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+    }
+    showToast('Скопировано в буфер обмена', 'success');
+  } catch (e) {
+    showToast('Не удалось скопировать текст', 'warn');
   }
 }
 
+function copyTextById(elId) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  const text = el.value !== undefined && el.tagName === 'TEXTAREA' ? el.value : el.textContent;
+  copyPlainText(text || '');
+}
+
 // ------------------------------------------------------------------------
-// 3. Top Toolbar Controls & Policy Updates
+// 3. Navigation & Window Controls
 // ------------------------------------------------------------------------
-async function setMode(mode) {
-  state.mode = mode;
-  document.querySelectorAll('.mode-btn').forEach(btn => {
-    const active = btn.dataset.mode === mode;
-    btn.classList.toggle('bg-surface', active);
-    btn.classList.toggle('text-ink', active);
-    btn.classList.toggle('border-hairline', active);
-    btn.classList.toggle('text-muted', !active);
-    btn.classList.toggle('border-transparent', !active);
+function switchView(viewId) {
+  state.activeView = viewId;
+  document.querySelectorAll('.tab-view').forEach(el => {
+    el.classList.toggle('active', el.id === `view-${viewId}`);
+  });
+  document.querySelectorAll('.nav-item').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.view === viewId);
   });
 
+  const rightPanel = document.getElementById('right-panel');
+  if (rightPanel) {
+    rightPanel.classList.toggle('hidden', viewId !== 'orchestrator');
+  }
+
+  if (viewId === 'orchestrator') requestAnimationFrame(drawConnections);
+  if (viewId === 'models') fetchAccountsAndModels();
+  if (viewId === 'solutions') { fetchRealHistory(); renderSolutionsTab(); }
+  if (viewId === 'dlp') { fetchDlpLogs(); runDlpBench(); }
+  if (viewId === 'ide') fetchIdeIntegrations();
+  if (viewId === 'logs') renderFullLogsTable();
+}
+
+async function minimizeAppWindow() {
+  try {
+    await fetch('/v1/app/minimize', { method: 'POST' });
+    showToast('Свёрнуто в трей', 'info');
+  } catch (e) {}
+}
+
+async function quitAppWindow() {
+  try {
+    await fetch('/v1/app/quit', { method: 'POST' });
+    window.close();
+  } catch (e) {}
+}
+
+// ------------------------------------------------------------------------
+// 4. Header & Policy Controls
+// ------------------------------------------------------------------------
+async function updateBackendPolicy(patch) {
+  try {
+    await fetch('/v1/ui/policies', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(patch),
+    });
+  } catch (e) {}
+}
+
+function applyModeButtonsUI(mode) {
+  document.querySelectorAll('.mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.mode === mode);
+  });
   const badge = document.getElementById('inspector-mode-badge');
   if (badge) badge.textContent = mode === 'auto' ? 'AUTO' : mode === 'cascade' ? 'CASCADE' : 'MANUAL';
-  renderDagInspector();
+  const rBadge = document.getElementById('router-mode-badge');
+  if (rBadge) rBadge.textContent = mode === 'auto' ? 'AUTO' : mode === 'cascade' ? 'CASCADE' : 'MANUAL';
+}
 
+async function setMode(mode) {
+  state.mode = mode;
+  applyModeButtonsUI(mode);
+  syncWorkflowCanvas();
   await updateBackendPolicy({ mode });
 }
 
 async function onGlobalModelChange() {
   const sel = document.getElementById('global-model-select');
-  state.globalModel = sel ? sel.value : 'gemini-4-neon';
-  if (state.mode === 'manual') {
-    state.dagStages.forEach(s => {
-      if (!s.fixed) s.model = state.globalModel;
-    });
-    renderDagInspector();
+  const nextVal = sel ? sel.value : '';
+  if (!nextVal) return;
+  const meta = state.connectedModels.find(m => m.id === nextVal);
+  if (state.airGap && meta && !meta.local) {
+    showToast('Air-Gap включён: разрешены только локальные модели Ollama', 'warn');
+    const localModel = state.connectedModels.find(m => m.local);
+    if (localModel && sel) sel.value = localModel.id;
+    return;
   }
+  state.globalModel = nextVal;
+  syncWorkflowCanvas();
   await updateBackendPolicy({ active_model: state.globalModel });
 }
 
 async function syncGlobalFlags(source) {
-  state.dlpEnabled = document.getElementById('toggle-dlp').checked;
-  state.irEnabled = document.getElementById('toggle-ir').checked;
+  const dlpEl = document.getElementById('toggle-dlp');
+  const irEl = document.getElementById('toggle-ir');
+  const tbAir = document.getElementById('toggle-airgap');
+  const dlpAir = document.getElementById('dlp-pol-airgap');
 
-  const tbAirGap = document.getElementById('toggle-airgap');
-  const dlpAirGap = document.getElementById('dlp-pol-airgap');
-  if (source === 'dlp') {
-    state.airGap = dlpAirGap.checked;
-    tbAirGap.checked = state.airGap;
-  } else {
-    state.airGap = tbAirGap.checked;
-    dlpAirGap.checked = state.airGap;
+  state.dlpEnabled = dlpEl ? dlpEl.checked : state.dlpEnabled;
+  state.irEnabled = irEl ? irEl.checked : state.irEnabled;
+
+  if (source === 'dlp' && dlpAir) {
+    state.airGap = dlpAir.checked;
+    if (tbAir) tbAir.checked = state.airGap;
+  } else if (tbAir) {
+    state.airGap = tbAir.checked;
+    if (dlpAir) dlpAir.checked = state.airGap;
   }
 
-  const irEl = document.getElementById('inspector-ir-level');
-  if (irEl) irEl.textContent = state.irEnabled ? 'L2 Symbolic DSL' : 'Выкл. (Raw UTF-8)';
+  const irLabel = document.getElementById('inspector-ir-level');
+  if (irLabel) irLabel.textContent = state.irEnabled ? 'L2 Symbolic DSL' : 'Выкл.';
 
   const zoneEl = document.getElementById('inspector-routing-zone');
   if (zoneEl) {
-    if (state.airGap) {
-      zoneEl.textContent = 'Air-Gap (Strict Local)';
-      zoneEl.className = 'font-mono text-crimson font-medium';
-      showBanner('Air-Gap активен: исходящий трафик в облачные API заблокирован, разрешена только локальная Ollama.', 'shield-alert', 'text-crimson');
-    } else {
-      zoneEl.textContent = 'Hybrid (Cloud + GPU)';
-      zoneEl.className = 'font-mono text-emerald';
-    }
+    zoneEl.textContent = state.airGap ? 'Strict Local' : 'Hybrid';
   }
 
-  renderDagInspector();
+  if (state.airGap) {
+    const localM = state.connectedModels.find(m => m.local);
+    if (localM) {
+      state.globalModel = localM.id;
+      const gSel = document.getElementById('global-model-select');
+      if (gSel) gSel.value = localM.id;
+    }
+    showBanner('Air-Gap активен: облачные API и Browser Bridge заблокированы, разрешена только локальная Ollama.', 'shield', 'text-crimson');
+  } else {
+    hideBanner();
+  }
+
+  syncWorkflowCanvas();
   runDlpBench();
 
   await updateBackendPolicy({
     dlp_enabled: state.dlpEnabled,
     compression_enabled: state.irEnabled,
-    air_gapped: state.airGap
+    air_gapped: state.airGap,
   });
 }
 
@@ -180,25 +306,21 @@ async function stepRework(delta) {
 }
 
 async function toggleBreakpoint() {
-  state.breakpointEnabled = !state.breakpointEnabled;
-  const btn = document.getElementById('btn-breakpoint');
-  if (btn) {
-    btn.classList.toggle('active', state.breakpointEnabled);
-    btn.setAttribute('data-tip', state.breakpointEnabled ? 'Точка останова: ВКЛ' : 'Точка останова');
-    btn.setAttribute('title', state.breakpointEnabled ? 'Точка останова: ВКЛ' : 'Точка останова');
-  }
+  const chk = document.getElementById('btn-breakpoint');
+  state.breakpointEnabled = chk ? chk.checked : !state.breakpointEnabled;
   showBanner(
     state.breakpointEnabled
       ? 'Точка останова включена: конвейер встанет на паузу перед этапом «Исполнитель».'
       : 'Точка останова отключена.',
-    'pause-circle',
+    'pause',
     state.breakpointEnabled ? 'text-amber' : 'text-muted'
   );
   await updateBackendPolicy({ breakpoint_enabled: state.breakpointEnabled });
 }
 
 function resumeBreakpoint() {
-  document.getElementById('breakpoint-bar').classList.add('hidden');
+  const bar = document.getElementById('breakpoint-bar');
+  if (bar) bar.classList.add('hidden');
   if (typeof state.pausedResumeCallback === 'function') {
     const cb = state.pausedResumeCallback;
     state.pausedResumeCallback = null;
@@ -210,1343 +332,975 @@ function clearSession() {
   if (state.isRunning) return;
   state.traces = [];
   renderTraces();
-  showBanner('Сессия очищена.', 'trash-2', 'text-muted');
+  showToast('История ответов очищена', 'info');
 }
 
-let latestUpdateData = null;
-let updatePollTimer = null;
-
-function openUpdateModal(data) {
-  const d = data || latestUpdateData;
-  if (!d) return;
-  const m = document.getElementById('modal-update');
-  if (!m) return;
-  const currEl = document.getElementById('update-modal-curr-ver');
-  const newEl = document.getElementById('update-modal-new-ver');
-  const notesEl = document.getElementById('update-modal-notes-box');
-  const manualBtn = document.getElementById('btn-manual-download');
-  const inAppBtn = document.getElementById('btn-inapp-update');
-  const progContainer = document.getElementById('update-progress-container');
-
-  if (currEl && d.version) currEl.textContent = 'v' + d.version;
-  if (newEl && d.latest_version) newEl.textContent = 'v' + d.latest_version;
-  if (notesEl) notesEl.textContent = d.release_notes || 'Доступны плановые улучшения стабильности и расширение функционала.';
-  if (manualBtn) {
-    manualBtn.href = d.download_url || d.release_url || '#';
+function toggleTraceDrawer(forceOpen) {
+  const drawer = document.getElementById('trace-drawer');
+  const resizer = document.getElementById('trace-resizer');
+  if (!drawer) return;
+  state.traceDrawerOpen = typeof forceOpen === 'boolean' ? forceOpen : !state.traceDrawerOpen;
+  drawer.classList.toggle('hidden', !state.traceDrawerOpen);
+  if (resizer) resizer.classList.toggle('hidden', !state.traceDrawerOpen);
+  if (!state.traceDrawerOpen) {
+    toggleTraceExpand(false);
   }
+  setTimeout(drawConnections, 30);
+}
 
-  // Reset progress UI
-  if (progContainer) progContainer.classList.add('hidden');
-  if (inAppBtn) {
-    inAppBtn.disabled = false;
-    inAppBtn.innerHTML = '<i data-lucide="zap" class="w-3.5 h-3.5"></i><span>Обновить прямо сейчас</span>';
+function toggleTraceExpand(forceExpand) {
+  const drawer = document.getElementById('trace-drawer');
+  const backdrop = document.getElementById('trace-backdrop');
+  const btn = document.getElementById('btn-expand-traces');
+  if (!drawer) return;
+  const shouldExpand = typeof forceExpand === 'boolean' ? forceExpand : !drawer.classList.contains('expanded');
+  drawer.classList.toggle('expanded', shouldExpand);
+  if (backdrop) backdrop.classList.toggle('hidden', !shouldExpand);
+  if (btn) btn.textContent = shouldExpand ? 'Сжать' : 'Развернуть';
+}
+
+function copyLatestTrace() {
+  const latest = (state.traces || [])[0];
+  if (!latest) {
+    showToast('Нет ответа для копирования', 'info');
+    return;
   }
-
-  m.classList.remove('hidden');
-  if (window.lucide) lucide.createIcons({ nodes: [m] });
+  const text = (latest.stages && latest.stages[0] && latest.stages[0].content) || latest.prompt || '';
+  copyPlainText(text);
 }
 
-function closeUpdateModal() {
-  if (updatePollTimer) clearInterval(updatePollTimer);
-  const m = document.getElementById('modal-update');
-  if (m) m.classList.add('hidden');
-}
-
-async function installUpdateNow() {
-  const btn = document.getElementById('btn-inapp-update');
-  const btnLater = document.getElementById('btn-update-later');
-  const progContainer = document.getElementById('update-progress-container');
-  const progBar = document.getElementById('update-progress-bar');
-  const progLabel = document.getElementById('update-progress-label');
-  const progPct = document.getElementById('update-progress-pct');
-
-  if (btn) btn.disabled = true;
-  if (btnLater) btnLater.disabled = true;
-  if (progContainer) progContainer.classList.remove('hidden');
+function initTraceResizer() {
+  const resizer = document.getElementById('trace-resizer');
+  const drawer = document.getElementById('trace-drawer');
+  const bottomPane = document.getElementById('orch-bottom-pane');
+  if (!resizer || !drawer) return;
 
   try {
-    const res = await fetch('/v1/system/update/install', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ download_url: latestUpdateData?.download_url })
-    });
-    const d = await res.json();
-    if (d.status === 'error') {
-      alert(d.message || 'Ошибка запуска обновления');
-      if (btn) btn.disabled = false;
-      return;
+    const savedH = Number(localStorage.getItem('zca_trace_drawer_h'));
+    const maxH = Math.max(180, Math.round(window.innerHeight * 0.65));
+    if (savedH >= 110 && savedH <= maxH) {
+      drawer.style.height = `${savedH}px`;
     }
+  } catch (e) {}
 
-    // Start polling progress
-    if (updatePollTimer) clearInterval(updatePollTimer);
-    updatePollTimer = setInterval(async () => {
-      try {
-        const pRes = await fetch('/v1/system/update/progress');
-        if (!pRes.ok) return;
-        const p = await pRes.json();
+  let startY = 0;
+  let startH = 0;
+  let startPaneH = 0;
+  let dragging = false;
 
-        if (progBar) progBar.style.width = (p.percent || 0) + '%';
-        if (progPct) progPct.textContent = (p.percent || 0) + '%';
-        if (progLabel) progLabel.textContent = p.message || 'Скачивание обновления...';
-
-        if (p.status === 'applying') {
-          if (progLabel) progLabel.textContent = 'Замена файлов и перезапуск приложения...';
-          clearInterval(updatePollTimer);
-        } else if (p.status === 'error') {
-          clearInterval(updatePollTimer);
-          alert('Ошибка при обновлении: ' + (p.error || p.message));
-          if (btn) btn.disabled = false;
-          if (btnLater) btnLater.disabled = false;
-        }
-      } catch (err) {
-        // When process terminates and restarts, connection will drop (expected)
-        clearInterval(updatePollTimer);
-        if (progLabel) progLabel.textContent = 'Перезапуск приложения...';
-      }
-    }, 250);
-
-  } catch (err) {
-    alert('Не удалось начать установку: ' + err);
-    if (btn) btn.disabled = false;
-    if (btnLater) btnLater.disabled = false;
-  }
-}
-
-async function checkUpdates(opts = {}) {
-  const isInteractive = opts.interactive !== false && !opts.autoPrompt;
-  const btn = document.getElementById('btn-check-updates');
-  const icon = btn ? btn.querySelector('svg, i') : null;
-  const statusLine = document.getElementById('update-status-line');
-  if (icon && isInteractive) icon.classList.add('animate-spin');
-
-  try {
-    const res = await fetch('/v1/ui/updates/check');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    latestUpdateData = data;
-
-    if (statusLine) {
-      if (data.status === 'offline') {
-        statusLine.textContent = 'Нет связи с GitHub';
-      } else if (data.has_update) {
-        statusLine.innerHTML = `<button onclick="openUpdateModal()" class="underline text-cobalt font-semibold hover:text-[#0955A3] cursor-pointer">Доступно обновление v${data.latest_version}</button>`;
-      } else {
-        statusLine.textContent = `Актуально · v${data.version} OK`;
-      }
-      statusLine.classList.remove('hidden');
+  const onMove = (ev) => {
+    if (!dragging) return;
+    const dy = ev.clientY - startY;
+    const maxH = Math.max(180, Math.round(window.innerHeight * 0.65));
+    const nextH = Math.min(maxH, Math.max(110, startH + dy));
+    drawer.style.height = `${Math.round(nextH)}px`;
+    if (bottomPane && bottomPane.style.height) {
+      const delta = nextH - startH;
+      bottomPane.style.height = `${Math.max(210, Math.round(startPaneH + delta))}px`;
     }
+    drawConnections();
+  };
 
-    if (data.status !== 'offline' && data.has_update) {
-      showBanner(`Доступно обновление: v${data.latest_version} (текущая: v${data.version}). Нажмите для скачивания.`, 'arrow-down-circle', 'text-cobalt');
-      const banner = document.getElementById('status-banner');
-      if (banner) {
-        banner.style.cursor = 'pointer';
-        banner.onclick = () => openUpdateModal(data);
-      }
-      if (opts.autoPrompt || isInteractive) {
-        openUpdateModal(data);
-      }
-    } else if (data.status === 'offline') {
-      if (isInteractive) {
-        showBanner('Нет связи с GitHub. Проверка обновлений не выполнена.', 'alert-circle', 'text-muted');
-      }
-    } else if (isInteractive) {
-      showBanner(`Версия v${data.version} актуальна (GitHub подтвержден).`, 'check-circle-2', 'text-emerald');
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove('dragging');
+    document.body.style.userSelect = '';
+    try { localStorage.setItem('zca_trace_drawer_h', String(parseInt(drawer.style.height || '0', 10) || 180)); } catch (e) {}
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+
+  resizer.addEventListener('mousedown', (ev) => {
+    ev.preventDefault();
+    dragging = true;
+    startY = ev.clientY;
+    startH = drawer.getBoundingClientRect().height;
+    startPaneH = bottomPane ? bottomPane.getBoundingClientRect().height : 0;
+    resizer.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+
+  window.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape' && drawer.classList.contains('expanded')) {
+      toggleTraceExpand(false);
     }
-  } catch (err) {
-    if (statusLine) {
-      statusLine.textContent = 'Ошибка проверки обновлений (нет связи)';
-      statusLine.classList.remove('hidden');
-    }
-    if (isInteractive) {
-      showBanner('Ошибка проверки обновлений (нет связи с GitHub).', 'alert-circle', 'text-amber');
-    }
-  } finally {
-    if (icon) icon.classList.remove('animate-spin');
-  }
-}
-
-function showBanner(text, iconName = 'info', colorClass = 'text-cobalt') {
-  const bar = document.getElementById('status-banner');
-  const txt = document.getElementById('status-banner-text');
-  const icon = document.getElementById('status-banner-icon');
-  if (!bar || !txt) return;
-  txt.textContent = text;
-  if (icon) {
-    icon.setAttribute('data-lucide', iconName);
-    icon.className = `w-3.5 h-3.5 shrink-0 ${colorClass}`;
-  }
-  bar.classList.remove('hidden');
-  if (window.lucide) lucide.createIcons({ nodes: [bar] });
-}
-
-function hideBanner() {
-  const bar = document.getElementById('status-banner');
-  if (bar) bar.classList.add('hidden');
-}
-
-async function updateBackendPolicy(patch) {
-  try {
-    await fetch('/v1/ui/policies', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(patch)
-    });
-  } catch (e) {
-    // silently fail
-  }
+  });
 }
 
 // ------------------------------------------------------------------------
-// 4. VIEW 1: Orchestrator Stream & DAG Inspector
+// 5. Connected Models & Channel Detection
 // ------------------------------------------------------------------------
 function getModelDisplayName(id) {
-  const map = {
-    'gemini-4-neon': 'Gemini 4 Neon',
-    'gemini-advanced': 'Gemini Advanced (1.5 Pro)',
-    'gemini-2.5-flash': 'Gemini 2.5 Flash',
-    'gpt-4o': 'ChatGPT Plus (GPT-4o)',
-    'gpt-4o-mini': 'GPT-4o Mini',
-    'chatgpt-plus': 'ChatGPT Plus',
-    'claude-3-7-sonnet': 'Claude 3.7 Sonnet',
-    'claude-pro': 'Claude Pro',
-    'qwen2.5-coder:14b': 'Qwen2.5-Coder 14B (Local)',
-    'qwen2.5-coder:7b': 'Qwen2.5-Coder 7B (Local)',
-    'qwen2.5-coder:32b': 'Qwen2.5-Coder 32B (Local)',
-    'qwen2.5-coder:1.5b': 'Qwen2.5-Coder 1.5B (Local)',
-    'deepseek-coder:6.7b': 'DeepSeek-Coder 6.7B (Local)',
-    'tier:local-fast': 'Локальный GPU (Fast)',
-    'tier:coding-top': 'Кодинг Топ (14B)',
-    'tier:reasoning-top': 'Рассуждения (Архитектор)'
-  };
   const found = state.connectedModels.find(m => m.id === id);
-  return (found && found.name) ? found.name : (map[id] || id);
+  return (found && found.name) ? found.name : id;
+}
+
+function classifyModelChannel(modelId) {
+  if (!modelId) return 'cloud';
+  const low = modelId.toLowerCase();
+  const found = state.connectedModels.find(m => m.id === modelId);
+  if ((found && found.local) || low.startsWith('ollama/') || state.ollamaModels.includes(modelId)) {
+    return 'local';
+  }
+  if (
+    low.endsWith('-web') ||
+    ['gemini-advanced', 'chatgpt-plus', 'claude-pro', 'deepseek-web', 'qwen-web', 'grok-web'].includes(low)
+  ) {
+    return 'web';
+  }
+  return 'cloud';
+}
+
+function countModelSources(modelId) {
+  const low = String(modelId || '').toLowerCase();
+  let apiCount = 0;
+  let webCount = 0;
+  for (const acc of (state.accounts || [])) {
+    if (!acc || acc.status === 'disabled' || acc.status === 'inactive') continue;
+    const qInfo = state.quotas?.by_account?.[acc.id];
+    const zqSet = new Set((qInfo?.zero_quota_models || []).map(x => String(x).toLowerCase()));
+    if (zqSet.has(low)) continue;
+    const accModels = (acc.models || []).map(m => String(m).toLowerCase());
+    if (!accModels.includes(low)) continue;
+    const isWeb = acc.kind === 'web_session' || acc.auth_type === 'browser_session' || acc.protocol === 'gemini-web-cookies';
+    if (isWeb) webCount += 1;
+    else apiCount += 1;
+  }
+  return { apiCount, webCount };
+}
+
+function classifyModelOptgroup(m) {
+  const id = String(m.id || '').toLowerCase();
+  if (m.local || id.startsWith('ollama/') || state.ollamaModels.includes(m.id)) {
+    return 'Local (Ollama)';
+  }
+  if (id.includes('gemini')) return 'Google Gemini';
+  if (id.includes('claude')) return 'Anthropic Claude';
+  return 'Прочие';
 }
 
 function renderGlobalModelSelect() {
   const sel = document.getElementById('global-model-select');
   if (!sel) return;
-  if (!state.connectedModels.length) {
+  const visibleModels = (state.connectedModels || []).filter(m => String(m.id || '').toLowerCase() !== 'gemini-2.5-pro');
+  if (!visibleModels.length) {
     sel.innerHTML = '<option value="" disabled selected>— Нет подключённых моделей —</option>';
     state.globalModel = '';
     return;
   }
-  const hasCurrent = state.connectedModels.some(m => m.id === state.globalModel);
-  if (!hasCurrent && state.connectedModels.length > 0) {
-    state.globalModel = state.connectedModels[0].id;
+  if (!visibleModels.some(m => m.id === state.globalModel)) {
+    state.globalModel = visibleModels[0].id;
   }
-  sel.innerHTML = state.connectedModels.map(m =>
-    `<option value="${escapeHtml(m.id)}" ${m.id === state.globalModel ? 'selected' : ''}>${escapeHtml(m.name)}</option>`
-  ).join('');
+  const groupOrder = ['Google Gemini', 'Anthropic Claude', 'Local (Ollama)', 'Прочие'];
+  const groups = {
+    'Google Gemini': [],
+    'Anthropic Claude': [],
+    'Local (Ollama)': [],
+    'Прочие': [],
+  };
+  for (const m of visibleModels) {
+    const grp = classifyModelOptgroup(m);
+    groups[grp].push(m);
+  }
+  sel.innerHTML = groupOrder
+    .filter(grp => groups[grp].length > 0)
+    .map(grp => {
+      const opts = groups[grp].map(m => {
+        const { apiCount, webCount } = countModelSources(m.id);
+        let srcTag = '';
+        if (grp === 'Local (Ollama)') {
+          srcTag = ' · [Local]';
+        } else if (apiCount > 0 || webCount > 0) {
+          srcTag = ` · [${apiCount} API · ${webCount} Web]`;
+        }
+        return `<option value="${escapeHtml(m.id)}" ${m.id === state.globalModel ? 'selected' : ''}>${escapeHtml(m.name + srcTag)}</option>`;
+      }).join('');
+      return `<optgroup label="${escapeHtml(grp)}">${opts}</optgroup>`;
+    })
+    .join('');
 }
 
-async function syncConnectedModels() {
+function syncOrchestrationModelSelects() {
+  const selectIds = [
+    'orch-architect-model',
+    'orch-coder-model',
+    'orch-reviewer-model',
+    'right-role-architect',
+    'right-role-executor',
+    'right-role-reviewer',
+  ];
+  const validModels = state.connectedModels.filter(m => m && m.id && !m.id.startsWith('tier:') && m.id !== 'cascade:architect');
+  selectIds.forEach(elId => {
+    const sel = document.getElementById(elId);
+    if (!sel) return;
+    const prevVal = sel.value;
+    if (!validModels.length) {
+      sel.innerHTML = '<option value="">— Нет моделей —</option>';
+      return;
+    }
+    sel.innerHTML = validModels
+      .map(m => `<option value="${escapeHtml(m.id)}">${escapeHtml(m.name)}</option>`)
+      .join('');
+    if (prevVal && validModels.some(m => m.id === prevVal)) {
+      sel.value = prevVal;
+    }
+  });
+}
+
+async function syncConnectedModels(forceRefresh = false) {
   try {
-    const res = await fetch('/v1/models');
+    const url = forceRefresh ? '/v1/models?refresh=true' : '/v1/models';
+    const res = await fetch(url);
     if (!res.ok) return;
     const data = await res.json();
     const rawList = data.data || [];
-    const realModels = rawList.filter(m => (m.id || m) !== 'mock-test');
+    const hiddenSet = new Set((state.quotas?.hidden_zero_quota_models || []).map(x => String(x).toLowerCase()));
+    const realModels = rawList.filter(m => {
+      const mid = m.id || m;
+      return isChatOrCodeModel(mid) && !hiddenSet.has(String(mid).toLowerCase());
+    });
     state.connectedModels = realModels.map(m => {
       const id = m.id || m;
-      const owner = m.owned_by || '';
-      const isLocal = id.includes('ollama') || id.includes('local') || owner.includes('ollama');
+      const owner = (m.owned_by || '').toLowerCase();
+      const isLocal = id.startsWith('ollama/') || owner.includes('ollama') || state.ollamaModels.includes(id);
       return {
-        id: id,
-        name: getModelDisplayName(id),
-        local: isLocal
+        id,
+        name: id,
+        owner: m.owned_by || '',
+        local: isLocal,
       };
     });
 
-    if (state.connectedModels.length === 0) {
-      state.globalModel = '';
-      state.dagStages[0].model = '';
-      state.dagStages[1].model = '';
-      state.dagStages[3].model = '';
-    } else {
-      if (!state.connectedModels.some(m => m.id === state.globalModel)) {
-        state.globalModel = state.connectedModels[0].id;
-      }
-      if (!state.dagStages[0].model || !state.connectedModels.some(m => m.id === state.dagStages[0].model)) {
-        const cloudM = state.connectedModels.find(m => !m.local);
-        state.dagStages[0].model = cloudM ? cloudM.id : state.connectedModels[0].id;
-      }
-      if (!state.dagStages[1].model || !state.connectedModels.some(m => m.id === state.dagStages[1].model)) {
-        const localM = state.connectedModels.find(m => m.local);
-        state.dagStages[1].model = localM ? localM.id : state.connectedModels[0].id;
-      }
-      if (!state.dagStages[3].model || !state.connectedModels.some(m => m.id === state.dagStages[3].model)) {
-        state.dagStages[3].model = state.dagStages[0].model;
-      }
-    }
-
     renderGlobalModelSelect();
-    renderDagInspector();
+    syncOrchestrationModelSelects();
+    syncWorkflowCanvas();
   } catch (err) {
     console.debug('Failed to sync connected models:', err);
   }
 }
 
-function renderMetrics() {
-  const tEl = document.getElementById('metric-tokens');
-  const cEl = document.getElementById('metric-cost');
-  const dEl = document.getElementById('metric-dlp');
-  const rEl = document.getElementById('metric-rework');
-  const pEl = document.getElementById('metric-actual-processed');
-
-  if (tEl) tEl.textContent = state.metrics.tokensSaved.toLocaleString('ru-RU');
-  if (cEl) cEl.textContent = '$' + state.metrics.costSaved.toFixed(2);
-  if (dEl) dEl.textContent = state.metrics.dlpMasked;
-  if (rEl) rEl.textContent = state.metrics.reworkLoops;
-  if (pEl) pEl.textContent = (state.metrics.actualProcessed || 0).toLocaleString('ru-RU');
+// ------------------------------------------------------------------------
+// 6. Workflow Canvas & SVG Bezier Graph Engine
+// ------------------------------------------------------------------------
+function getPortCenter(portId) {
+  const portEl = document.getElementById(portId);
+  const stage = document.getElementById('canvas-stage');
+  if (!portEl || !stage) return null;
+  const stageRect = stage.getBoundingClientRect();
+  const rect = portEl.getBoundingClientRect();
+  return {
+    x: rect.left - stageRect.left + rect.width / 2 + stage.scrollLeft,
+    y: rect.top - stageRect.top + rect.height / 2 + stage.scrollTop,
+  };
 }
 
-function renderDagInspector() {
-  const container = document.getElementById('dag-stage-list');
-  if (!container) return;
-  const allowOverride = state.mode === 'cascade' || state.mode === 'manual';
-
-  container.innerHTML = state.dagStages.map((stage, idx) => {
-    const dotClass =
-      stage.status === 'pass' ? 'bg-emerald' :
-      stage.status === 'running' ? 'bg-cobalt animate-pulse' :
-      stage.status === 'reject' ? 'bg-crimson' :
-      stage.status === 'paused' ? 'bg-amber' : 'bg-[#C9CFD6]';
-
-    const localModels = state.connectedModels.filter(m => m.local);
-    const defaultLocal = localModels.length ? localModels[0].id : 'Local Ollama';
-    const effectiveModel = state.airGap && !stage.fixed ? (stage.model && localModels.some(m => m.id === stage.model) ? stage.model : defaultLocal) : stage.model;
-
-    let controlHtml = '';
-    if (stage.fixed) {
-      controlHtml = `<span class="font-mono text-[11px] text-muted truncate">${stage.model}</span>`;
-    } else {
-      const filtered = state.connectedModels.filter(m => !state.airGap || m.local);
-      const opts = filtered.length
-        ? filtered.map(m => `<option value="${m.id}" ${m.id === effectiveModel ? 'selected' : ''}>${m.name}</option>`).join('')
-        : '<option value="" disabled selected>— Нет моделей —</option>';
-      controlHtml = `
-        <select
-          onchange="overrideStageModel(${idx}, this.value)"
-          ${allowOverride && !state.airGap && filtered.length ? '' : 'disabled'}
-          class="w-full h-6 px-1.5 font-mono text-[11px] text-ink bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt disabled:opacity-65 disabled:cursor-not-allowed truncate cursor-pointer"
-        >${opts}</select>
-      `;
-    }
-
-    return `
-      <div class="px-3.5 py-2 space-y-1.5">
-        <div class="flex items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <span class="w-2 h-2 rounded-full ${dotClass} shrink-0"></span>
-            <span class="text-[12px] font-medium text-ink truncate">${stage.label}</span>
-          </div>
-          <span class="font-mono text-[10px] uppercase text-muted shrink-0">${stage.status}</span>
-        </div>
-        <div>${controlHtml}</div>
-      </div>
-    `;
-  }).join('');
+function makeBezierD(p1, p2) {
+  const dx = Math.max(Math.abs(p2.x - p1.x) * 0.52, 24);
+  return `M ${p1.x.toFixed(1)} ${p1.y.toFixed(1)} C ${(p1.x + dx).toFixed(1)} ${p1.y.toFixed(1)}, ${(p2.x - dx).toFixed(1)} ${p2.y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
 }
 
-async function overrideStageModel(idx, modelId) {
-  state.dagStages[idx].model = modelId;
-  const patch = {};
-  if (idx === 0) patch.architect_model = modelId;
-  if (idx === 1) patch.executor_model = modelId;
-  if (idx === 3) patch.reviewer_model = modelId;
-  await updateBackendPolicy(patch);
-}
+function getEffectiveCanvasTarget() {
+  const live = state.liveActivity || {};
+  const isLiveActive = live.status && live.status !== 'IDLE' && live.active_count > 0;
+  const activeModel = isLiveActive
+    ? (live.actual_model || live.requested_model || state.globalModel)
+    : (state.mode === 'cascade' ? 'cascade:architect' : (state.globalModel || '—'));
 
-function formatPayloadHtml(stage) {
-  if (stage.payloadType === 'diff') {
-    return stage.payload.split('\n').map(line => {
-      const esc = escapeHtml(line);
-      if (line.startsWith('+') && !line.startsWith('+++')) return `<div class="diff-add px-2">${esc}</div>`;
-      if (line.startsWith('-') && !line.startsWith('---')) return `<div class="diff-del px-2">${esc}</div>`;
-      return `<div class="px-2 text-muted">${esc}</div>`;
-    }).join('');
+  let channel = 'cloud';
+  if (state.airGap) {
+    channel = 'local';
+  } else if (isLiveActive && live.channel) {
+    const ch = String(live.channel).toLowerCase();
+    channel = ch.includes('gpu') || ch.includes('ollama') ? 'local' : ch.includes('bridge') || ch.includes('web') ? 'web' : 'cloud';
+  } else {
+    channel = classifyModelChannel(activeModel);
   }
-  return `<pre class="px-2.5 py-2 m-0 text-[11px] font-mono text-ink whitespace-pre-wrap break-words">${escapeHtml(stage.payload)}</pre>`;
+  return { channel, activeModel, isFlowing: state.isRunning || isLiveActive };
 }
 
-function renderTraces() {
-  const stream = document.getElementById('trace-stream');
-  if (!stream) return;
-  if (!state.traces.length) {
-    stream.innerHTML = `
-      <div class="h-full flex flex-col items-center justify-center p-8 text-muted font-mono text-[12px] gap-2">
-        <i data-lucide="git-branch" class="w-8 h-8 opacity-40"></i>
-        <span>Оркестратор ожидает входящий запрос. Введите задачу ниже или отправьте из IDE.</span>
-      </div>
-    `;
-    if (window.lucide) lucide.createIcons({ nodes: [stream] });
+function _mapChannelNameToKey(ch) {
+  const s = String(ch || '').toLowerCase();
+  if (s.includes('gpu') || s.includes('ollama') || s === 'local') return 'local';
+  if (s.includes('bridge') || s.includes('web')) return 'web';
+  if (s.includes('api') || s === 'cloud') return 'cloud';
+  return null;
+}
+
+function updateCanvasFlowFromActivity(live, ev) {
+  const cf = state.canvasFlow;
+  if (cf.clearTimer) {
+    clearTimeout(cf.clearTimer);
+    cf.clearTimer = null;
+  }
+  const isLive = live && live.status && live.status !== 'IDLE' && live.active_count > 0;
+  if (isLive) {
+    cf.stage = live.stage || (live.channel ? 'target' : 'router');
+    cf.state = live.state || 'active';
+    cf.channel = _mapChannelNameToKey(live.channel) || getEffectiveCanvasTarget().channel;
+    drawConnections();
     return;
   }
+  if (ev && (ev.status === 'done' || ev.status === 'error')) {
+    cf.stage = ev.stage || (ev.channel ? 'target' : 'router');
+    cf.state = ev.state || (ev.status === 'done' ? 'ok' : 'error');
+    cf.channel = _mapChannelNameToKey(ev.channel) || getEffectiveCanvasTarget().channel;
+    const holdMs = cf.state === 'ok' ? 6000 : 8000;
+    cf.clearTimer = setTimeout(() => {
+      cf.stage = 'idle';
+      cf.state = 'idle';
+      cf.channel = null;
+      cf.clearTimer = null;
+      drawConnections();
+    }, holdMs);
+    drawConnections();
+  }
+}
 
-  stream.innerHTML = state.traces.map((run, rIdx) => {
-    const finalBadge =
-      run.finalStatus === 'PASS' ? `<span class="font-mono text-[11px] font-medium text-emerald bg-[#ECFDF3] border border-emerald/25 px-1.5 py-0.5 rounded">PASS</span>` :
-      run.finalStatus === 'ESCALATED' ? `<span class="font-mono text-[11px] font-medium text-crimson bg-[#FEF2F2] border border-crimson/25 px-1.5 py-0.5 rounded">ESCALATED</span>` :
-      run.finalStatus === 'REJECT' ? `<span class="font-mono text-[11px] font-medium text-crimson bg-[#FEF2F2] border border-crimson/25 px-1.5 py-0.5 rounded">REJECT</span>` :
-      `<span class="font-mono text-[11px] font-medium text-cobalt bg-[#EFF6FF] border border-cobalt/25 px-1.5 py-0.5 rounded">RUNNING</span>`;
+function _applyNodeStageClasses(targetChannel, stage, flowState) {
+  const nodeIds = ['node-input', 'node-dlp', 'node-router', 'node-local', 'node-cloud', 'node-web'];
+  nodeIds.forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.classList.remove('stage-active', 'stage-ok', 'stage-error', 'stage-timeout');
+  });
+  if (!flowState || flowState === 'idle') return;
 
-    const stagesHtml = run.stages.map((st, sIdx) => {
-      const stColor =
-        st.status === 'PASS' ? 'text-emerald' :
-        st.status === 'REJECT' ? 'text-crimson' :
-        st.status === 'REWORK' ? 'text-amber' : 'text-cobalt';
+  const targetNodeId = targetChannel === 'local' ? 'node-local' : targetChannel === 'web' ? 'node-web' : 'node-cloud';
+  const order = [
+    { key: 'ingress', id: 'node-input' },
+    { key: 'privacy', id: 'node-dlp' },
+    { key: 'router', id: 'node-router' },
+    { key: 'target', id: targetNodeId },
+  ];
+  const stageIdx = Math.max(0, order.findIndex(o => o.key === stage));
 
-      const stIcon =
-        st.status === 'PASS' ? 'check-circle-2' :
-        st.status === 'REJECT' ? 'x-circle' : 'loader-2';
+  order.forEach((item, idx) => {
+    const el = document.getElementById(item.id);
+    if (!el) return;
+    if (flowState === 'ok') {
+      el.classList.add('stage-ok');
+    } else if (flowState === 'error' || flowState === 'timeout') {
+      if (idx < stageIdx) el.classList.add('stage-ok');
+      else if (idx === stageIdx) el.classList.add(flowState === 'timeout' ? 'stage-timeout' : 'stage-error');
+    } else if (flowState === 'active') {
+      if (idx < stageIdx) el.classList.add('stage-ok');
+      else if (idx === stageIdx) el.classList.add('stage-active');
+    }
+  });
+}
 
-      return `
-        <div class="border-t border-hairline">
-          <button
-            type="button"
-            onclick="toggleStageExpand(${rIdx}, ${sIdx})"
-            class="w-full px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-panel/70 transition-colors"
-          >
-            <div class="flex items-center gap-2 min-w-0">
-              <i data-lucide="${st.expanded ? 'chevron-down' : 'chevron-right'}" class="w-3.5 h-3.5 text-muted shrink-0"></i>
-              <i data-lucide="${stIcon}" class="w-3.5 h-3.5 ${stColor} shrink-0 ${st.status === 'RUNNING' ? 'animate-spin' : ''}"></i>
-              <span class="text-[12px] font-medium text-ink truncate">${escapeHtml(st.title)}</span>
-              <span class="font-mono text-[11px] text-muted hidden sm:inline truncate">· ${escapeHtml(st.model)}</span>
-            </div>
-            <div class="flex items-center gap-3 font-mono text-[11px] text-muted shrink-0">
-              <span>TTFT <strong class="text-ink font-medium">${st.ttft}</strong></span>
-              <span>${st.duration}</span>
-              <span class="text-cobalt">IR ${st.irSaved}</span>
-              ${st.dlpCount > 0 ? `<span class="text-crimson">DLP:${st.dlpCount}</span>` : ''}
-              <span class="font-semibold ${stColor} w-14 text-right">${st.status}</span>
-            </div>
-          </button>
-          ${st.expanded ? `
-            <div class="bg-panel border-t border-hairline font-mono text-[11px] overflow-x-auto">
-              ${formatPayloadHtml(st)}
-            </div>
-          ` : ''}
-        </div>
-      `;
-    }).join('');
+function drawConnections() {
+  const svg = document.getElementById('graph-svg');
+  const stage = document.getElementById('canvas-stage');
+  if (!svg || !stage) return;
+  const stageRect = stage.getBoundingClientRect();
+  if (stageRect.width === 0 || stageRect.height === 0) return;
 
-    return `
-      <article class="bg-surface">
-        <div class="px-4 py-2.5 bg-panel/60 flex flex-wrap items-center justify-between gap-2">
-          <div class="flex items-center gap-2 min-w-0">
-            <i data-lucide="message-square" class="w-3.5 h-3.5 text-muted shrink-0"></i>
-            <span class="text-[13px] font-medium text-ink break-words">${escapeHtml(run.prompt)}</span>
-          </div>
-          ${finalBadge}
-        </div>
-        <div class="px-4 py-1.5 border-t border-hairline bg-surface flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-ink">
-          <i data-lucide="zap" class="w-3.5 h-3.5 text-amber shrink-0"></i>
-          <span>[Архитектор: <strong>${escapeHtml(run.attribution.architect)}</strong>]</span>
-          <i data-lucide="arrow-right" class="w-3 h-3 text-muted shrink-0"></i>
-          <span>[Исполнитель: <strong>${escapeHtml(run.attribution.executor)}</strong>]</span>
-        </div>
-        <div>${stagesHtml}</div>
-      </article>
+  const { channel } = getEffectiveCanvasTarget();
+  const cf = state.canvasFlow || { stage: 'idle', state: 'idle', channel: null };
+  const effChan = (cf.state !== 'idle' && cf.channel) ? cf.channel : channel;
+  const flowState = cf.state || 'idle';
+  const flowStage = cf.stage || 'idle';
+
+  _applyNodeStageClasses(effChan, flowStage, flowState);
+
+  const stageRank = { ingress: 0, privacy: 1, router: 2, target: 3 }[flowStage] ?? -1;
+
+  const edges = [
+    { id: 'e-in-dlp', from: 'port-input-out', to: 'port-dlp-in', segIdx: 0 },
+    { id: 'e-dlp-router', from: 'port-dlp-out', to: 'port-router-in', segIdx: 1 },
+    { id: 'e-router-local', from: 'port-router-out', to: 'port-local-in', target: 'local', segIdx: 2 },
+    { id: 'e-router-cloud', from: 'port-router-out', to: 'port-cloud-in', target: 'cloud', segIdx: 2 },
+    { id: 'e-router-web', from: 'port-router-out', to: 'port-web-in', target: 'web', segIdx: 2 },
+  ];
+
+  let svgContent = '';
+  state.activeFlowPaths = [];
+
+  edges.forEach(edge => {
+    const p1 = getPortCenter(edge.from);
+    const p2 = getPortCenter(edge.to);
+    if (!p1 || !p2) return;
+    const d = makeBezierD(p1, p2);
+
+    const isSelectedTarget = !edge.target || edge.target === effChan;
+    let baseClass = 'graph-edge-base';
+    let flowClass = 'graph-edge-flow';
+    let animateSeg = false;
+
+    if (edge.target && state.airGap && edge.target !== 'local') {
+      baseClass += ' dimmed';
+    } else if (isSelectedTarget && flowState !== 'idle') {
+      if (flowState === 'ok') {
+        baseClass += ' stage-ok';
+      } else if (flowState === 'error' || flowState === 'timeout') {
+        const failCls = flowState === 'timeout' ? ' stage-timeout' : ' stage-error';
+        if (edge.segIdx < stageRank - 1) baseClass += ' stage-ok';
+        else if (edge.segIdx === Math.max(0, stageRank - 1) || (stageRank === 0 && edge.segIdx === 0)) baseClass += failCls;
+      } else if (flowState === 'active') {
+        if (edge.segIdx < stageRank) baseClass += ' stage-ok';
+        else if (edge.segIdx === stageRank || (stageRank === 3 && edge.segIdx === 2)) {
+          baseClass += ' stage-active';
+          flowClass += ' stage-active';
+          animateSeg = true;
+        }
+      }
+    }
+
+    svgContent += `<path id="${edge.id}-base" class="${baseClass}" d="${d}" />`;
+    if (animateSeg) {
+      svgContent += `<path id="${edge.id}-flow" class="${flowClass}" d="${d}" />`;
+      state.activeFlowPaths.push(`${edge.id}-base`);
+    }
+  });
+
+  svg.innerHTML = svgContent;
+  cancelAnimationFrame(state.particleAnimId);
+}
+
+function startParticleLoop() {
+  cancelAnimationFrame(state.particleAnimId);
+  const startTime = performance.now();
+  function tick(now) {
+    const { isFlowing } = getEffectiveCanvasTarget();
+    if (!isFlowing) return;
+    const particle = document.getElementById('flow-particle');
+    if (particle && state.activeFlowPaths.length === 3) {
+      const cycleMs = 1400;
+      const progress = ((now - startTime) % cycleMs) / cycleMs;
+      const segIndex = Math.min(2, Math.floor(progress * 3));
+      const segT = (progress * 3) - segIndex;
+      const pathEl = document.getElementById(state.activeFlowPaths[segIndex]);
+      if (pathEl && typeof pathEl.getTotalLength === 'function') {
+        const len = pathEl.getTotalLength();
+        const pt = pathEl.getPointAtLength(len * segT);
+        particle.setAttribute('cx', pt.x.toFixed(1));
+        particle.setAttribute('cy', pt.y.toFixed(1));
+        particle.setAttribute('fill', segIndex === 1 && state.dlpEnabled ? '#6366F1' : '#10B981');
+      }
+    }
+    state.particleAnimId = requestAnimationFrame(tick);
+  }
+  state.particleAnimId = requestAnimationFrame(tick);
+}
+
+function syncWorkflowCanvas() {
+  const { channel, activeModel } = getEffectiveCanvasTarget();
+  const chanLabel = channel === 'local' ? 'Local GPU' : channel === 'web' ? 'Browser Bridge' : 'Cloud API';
+
+  const chEl = document.getElementById('canvas-channel-label');
+  if (chEl) chEl.textContent = chanLabel;
+
+  const rModel = document.getElementById('router-model-label');
+  if (rModel) rModel.textContent = activeModel || '—';
+
+  const hintEl = document.getElementById('composer-target-hint');
+  if (hintEl) hintEl.textContent = `Цель: ${activeModel || '—'}`;
+
+  const dlpNode = document.getElementById('node-dlp');
+  const dlpBadges = document.getElementById('dlp-node-badges');
+  if (dlpNode) dlpNode.classList.toggle('indigo-active', state.dlpEnabled || state.irEnabled);
+  if (dlpBadges) {
+    dlpBadges.innerHTML = `
+      <span class="mini-badge ${state.dlpEnabled ? 'indigo' : ''}">DLP: ${state.dlpEnabled ? 'ON' : 'OFF'}</span>
+      <span class="mini-badge ${state.irEnabled ? 'indigo' : ''}">BPE-IR: ${state.irEnabled ? 'ON' : 'OFF'}</span>
     `;
-  }).join('');
+  }
 
-  if (window.lucide) lucide.createIcons({ nodes: [stream] });
+  // Subtitles for target nodes from real state
+  const localModel = state.ollamaModels[0] || (state.connectedModels.find(m => m.local)?.id) || 'Офлайн';
+  const cloudModel = (state.connectedModels.find(m => classifyModelChannel(m.id) === 'cloud')?.id) || 'Нет API-ключей';
+  const webModel = (state.connectedModels.find(m => classifyModelChannel(m.id) === 'web')?.id) || 'Не авторизован';
+
+  const lSub = document.getElementById('local-target-model');
+  if (lSub) lSub.textContent = channel === 'local' && activeModel ? activeModel : localModel;
+  const cSub = document.getElementById('cloud-target-model');
+  if (cSub) cSub.textContent = channel === 'cloud' && activeModel !== 'cascade:architect' ? activeModel : cloudModel;
+  const wSub = document.getElementById('web-target-model');
+  if (wSub) wSub.textContent = channel === 'web' && activeModel ? activeModel : webModel;
+
+  const targets = [
+    { key: 'local', node: 'node-local', badge: 'badge-local-active' },
+    { key: 'cloud', node: 'node-cloud', badge: 'badge-cloud-active' },
+    { key: 'web', node: 'node-web', badge: 'badge-web-active' },
+  ];
+  targets.forEach(t => {
+    const nEl = document.getElementById(t.node);
+    const bEl = document.getElementById(t.badge);
+    const isActive = channel === t.key;
+    const isBlocked = state.airGap && t.key !== 'local';
+    if (nEl) {
+      nEl.classList.toggle('active-target', isActive);
+      nEl.classList.toggle('blocked', isBlocked);
+    }
+    if (bEl) bEl.classList.toggle('hidden', !isActive);
+  });
+
+  const cAir = document.getElementById('cloud-airgap-badge');
+  const wAir = document.getElementById('web-airgap-badge');
+  if (cAir) cAir.classList.toggle('hidden', !state.airGap);
+  if (wAir) wAir.classList.toggle('hidden', !state.airGap);
+
+  requestAnimationFrame(drawConnections);
 }
 
-function toggleStageExpand(rIdx, sIdx) {
-  state.traces[rIdx].stages[sIdx].expanded = !state.traces[rIdx].stages[sIdx].expanded;
-  renderTraces();
+async function selectCanvasChannel(target) {
+  if (state.airGap && target !== 'local') {
+    showToast('Заблокировано политикой Air-Gap (только Local GPU)', 'warn');
+    return;
+  }
+  const match = state.connectedModels.find(m => classifyModelChannel(m.id) === target);
+  if (!match) {
+    showToast(`Нет активной модели для канала «${target}». Подключите её в разделе «Модели и пул».`, 'warn');
+    return;
+  }
+  state.globalModel = match.id;
+  const gSel = document.getElementById('global-model-select');
+  if (gSel) gSel.value = match.id;
+  if (state.mode === 'cascade') {
+    await setMode('manual');
+  }
+  syncWorkflowCanvas();
+  await updateBackendPolicy({ active_model: match.id });
+  showToast(`Выбрана модель: ${match.id}`, 'success');
 }
 
+// ------------------------------------------------------------------------
+// 7. Cascade Task Execution & Stop (Real SSE /v1/chat/completions)
+// ------------------------------------------------------------------------
 function runQuickPrompt(type) {
   const input = document.getElementById('prompt-input');
-  if (type === 'refactor') {
-    input.value = 'Рефакторинг auth.py: вынести валидацию сессии и ротацию токенов в отдельный класс';
-  } else {
-    input.value = 'Тест REJECT -> Rework: добавить проверку таймаута в core/drivers/ollama.py с обработкой ошибок';
-  }
-  startRealOrSimulatedExecution(input.value);
-  input.value = '';
+  if (!input) return;
+  input.value = type === 'refactor'
+    ? 'Проведи аудит и рефакторинг core/auth.py с проверкой токенов'
+    : 'Сгенерируй Python-скрипт, проверь через Local Hard Gate и исправь при ошибке';
+  input.focus();
 }
 
 function handlePromptSubmit(e) {
   e.preventDefault();
   const input = document.getElementById('prompt-input');
-  const val = input.value.trim();
-  if (!val || state.isRunning) return;
+  if (!input) return;
+  const text = input.value.trim();
+  if (!text) return;
   input.value = '';
-  startRealOrSimulatedExecution(val);
+  startRealExecution(text);
 }
 
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
+function stopExecution() {
+  if (state.abortController) {
+    try { state.abortController.abort(); } catch (e) {}
+  }
 }
 
-async function startRealOrSimulatedExecution(promptText) {
+function renderTraces() {
+  const badge = document.getElementById('trace-count-badge');
+  if (badge) badge.textContent = String(state.traces.length);
+  const list = document.getElementById('trace-stream');
+  if (!list) return;
+  if (!state.traces.length) {
+    list.innerHTML = '<div style="font-size:11.5px;color:var(--text-muted);text-align:center;padding:12px;">Нет запусков в текущей сессии</div>';
+    return;
+  }
+  list.innerHTML = state.traces.map(run => {
+    const stCls = run.finalStatus === 'PASS' ? 'emerald' : run.finalStatus === 'ERROR' ? 'rose' : 'blue';
+    const stage = run.stages[0] || {};
+    return `
+      <div class="trace-card">
+        <div class="trace-card-head">
+          <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(run.prompt)}</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-shrink:0;">
+            <span class="field-hint">${escapeHtml(stage.model || '—')} · ${escapeHtml(stage.ttft || '')}</span>
+            <span class="mini-badge ${stCls}">${escapeHtml(run.finalStatus)}</span>
+          </div>
+        </div>
+        <div class="trace-payload">${escapeHtml(stage.payload || 'Ожидание ответа...')}</div>
+      </div>
+    `;
+  }).join('');
+}
+
+async function startRealExecution(promptText) {
   if (state.isRunning) return;
   const sendBtn = document.getElementById('btn-send');
+  const stopBtn = document.getElementById('btn-stop-req');
 
   if (!state.connectedModels.length) {
-    const run = {
-      id: 'run-' + Date.now(),
-      prompt: promptText,
-      attribution: { architect: '—', executor: '—' },
-      finalStatus: 'ERROR',
-      stages: [{
-        key: 'no-models',
-        title: 'Ошибка: Нет подключённых моделей',
-        model: '—',
-        status: 'REJECT',
-        ttft: '0ms',
-        duration: '0s',
-        irSaved: '0%',
-        dlpCount: 0,
-        expanded: true,
-        payloadType: 'text',
-        payload: 'Нет подключённых моделей для выполнения запроса.\nПерейдите в раздел «Модели и пул» и подключите API-ключ или запустите локальную модель через Ollama.'
-      }]
-    };
-    state.traces.unshift(run);
-    renderTraces();
+    showToast('Нет подключённых моделей. Перейдите в «Модели и пул».', 'warn');
     return;
   }
 
   state.isRunning = true;
+  state.abortController = new AbortController();
   if (sendBtn) sendBtn.disabled = true;
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.classList.add('active');
+  }
 
-  const activeTarget = state.airGap ? 'tier:local-fast' : (state.mode === 'cascade' ? 'cascade:architect' : (state.globalModel || state.connectedModels[0].id));
-  const activeModelDisplay = getModelDisplayName(activeTarget);
+  const activeTarget = state.airGap
+    ? (state.connectedModels.find(m => m.local)?.id || 'tier:local-fast')
+    : (state.mode === 'cascade' ? 'cascade:architect' : (state.globalModel || state.connectedModels[0].id));
 
   const run = {
     id: 'run-' + Date.now(),
     prompt: promptText,
-    attribution: { architect: activeModelDisplay, executor: activeModelDisplay },
     finalStatus: 'RUNNING',
-    stages: []
+    stages: [{
+      model: activeTarget,
+      ttft: '...',
+      payload: '',
+    }],
   };
   state.traces.unshift(run);
-  state.dagStages.forEach(s => s.status = 'idle');
-  renderDagInspector();
+  toggleTraceDrawer(true);
   renderTraces();
+  syncWorkflowCanvas();
 
   const startTime = Date.now();
-  state.dagStages[0].status = 'running';
-  renderDagInspector();
-
-  const activeStage = {
-    key: 'execution',
-    title: state.mode === 'cascade' ? 'Конвейер Архитектора' : `Запрос к модели · ${activeModelDisplay}`,
-    model: activeModelDisplay,
-    status: 'RUNNING',
-    ttft: '...',
-    duration: '...',
-    irSaved: state.irEnabled ? 'L2 IR' : '0%',
-    dlpCount: 0,
-    expanded: true,
-    payloadType: 'text',
-    payload: ''
-  };
-  run.stages.push(activeStage);
-  renderTraces();
-
   try {
     const response = await fetch('/v1/chat/completions', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'X-ZCA-Source': 'Web UI' },
+      signal: state.abortController.signal,
       body: JSON.stringify({
         model: activeTarget,
         messages: [{ role: 'user', content: promptText }],
-        stream: true
-      })
+        stream: true,
+      }),
     });
 
     if (!response.ok) {
       const errText = await response.text();
-      activeStage.status = 'REJECT';
-      activeStage.payload = `Ошибка сервера (${response.status}): ${errText}`;
-      activeStage.duration = `${((Date.now() - startTime) / 1000).toFixed(1)}s`;
       run.finalStatus = 'ERROR';
-      state.dagStages.forEach(s => s.status = 'reject');
+      run.stages[0].payload = `Ошибка сервера (${response.status}): ${errText}`;
       return;
     }
 
     const zcaModel = response.headers.get('x-zca-model');
-    if (zcaModel) {
-      activeStage.model = zcaModel;
-      run.attribution.architect = zcaModel;
-    }
+    if (zcaModel) run.stages[0].model = zcaModel;
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder('utf-8');
     let buffer = '';
     let fullContent = '';
     let firstChunkTime = null;
+    let streamError = null;
 
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
-
       if (!firstChunkTime) {
         firstChunkTime = Date.now();
-        activeStage.ttft = `${firstChunkTime - startTime}ms`;
+        run.stages[0].ttft = `${firstChunkTime - startTime}ms`;
       }
-
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop();
-
       for (const line of lines) {
         const trimmed = line.trim();
-        if (trimmed.startsWith('data: ')) {
-          const jsonStr = trimmed.replace('data: ', '').trim();
-          if (jsonStr === '[DONE]') continue;
-          try {
-            const parsed = JSON.parse(jsonStr);
-            const chunk = parsed.choices?.[0]?.delta?.content || '';
-            fullContent += chunk;
-            activeStage.payload = fullContent;
-          } catch (e) {}
-        }
+        if (!trimmed.startsWith('data: ')) continue;
+        const jsonStr = trimmed.slice(6).trim();
+        if (jsonStr === '[DONE]') continue;
+        try {
+          const parsed = JSON.parse(jsonStr);
+          if (parsed.error) {
+            streamError = typeof parsed.error === 'string' ? parsed.error : (parsed.error.message || JSON.stringify(parsed.error));
+            break;
+          }
+          const chunk = parsed.choices?.[0]?.delta?.content || '';
+          fullContent += chunk;
+          run.stages[0].payload = fullContent;
+        } catch (e) {}
       }
+      if (streamError) break;
       renderTraces();
     }
 
-    activeStage.status = 'PASS';
-    activeStage.duration = `${((Date.now() - startTime) / 1000).toFixed(1)}s`;
-    run.finalStatus = 'PASS';
-    state.dagStages.forEach(s => s.status = 'pass');
+    if (streamError) {
+      run.finalStatus = 'ERROR';
+      run.stages[0].payload = (fullContent ? fullContent + '\n\n' : '') + `[Ошибка]: ${streamError}`;
+    } else {
+      run.finalStatus = 'PASS';
+    }
   } catch (err) {
-    activeStage.status = 'REJECT';
-    activeStage.payload = `Сбой сети или шлюза: ${err.message}`;
-    activeStage.duration = `${((Date.now() - startTime) / 1000).toFixed(1)}s`;
-    run.finalStatus = 'ERROR';
-    state.dagStages.forEach(s => s.status = 'reject');
+    if (err.name === 'AbortError') {
+      run.finalStatus = 'STOPPED';
+      run.stages[0].payload += '\n[Остановлено пользователем]';
+      showToast('Генерация остановлена', 'warn');
+    } else {
+      run.finalStatus = 'ERROR';
+      run.stages[0].payload = `Сбой сети или шлюза: ${err.message}`;
+    }
   } finally {
     state.isRunning = false;
+    state.abortController = null;
     if (sendBtn) sendBtn.disabled = false;
-    renderDagInspector();
+    if (stopBtn) {
+      stopBtn.disabled = true;
+      stopBtn.classList.remove('active');
+    }
     renderTraces();
+    syncWorkflowCanvas();
     fetchSystemStatus();
   }
 }
 
 // ------------------------------------------------------------------------
-// 5. VIEW 2: Real Models & Accounts Pool (Quota Mesh & Web Subscriptions)
+// 8. Live Console, Mini SVG Charts & ActivityTracker SSE
 // ------------------------------------------------------------------------
-let _webAuthPollTimer = null;
-
-async function startWebAuth(provider, accountId) {
-  const prov = (provider || 'gemini').toLowerCase();
-  const accParam = accountId ? `?account_id=${encodeURIComponent(accountId)}` : '';
-  const label = accountId ? `${prov.toUpperCase()} (${accountId})` : prov.toUpperCase();
-  showModelsLog(`[AUTH] Запуск окна авторизации для ${label}... Пожалуйста, выполните вход в браузере.`, 'text-cobalt');
-
-  if (_webAuthPollTimer) {
-    clearInterval(_webAuthPollTimer);
-    _webAuthPollTimer = null;
-  }
-
-  try {
-    const res = await fetch(`/v1/providers/web-auth/${encodeURIComponent(prov)}${accParam}`, { method: 'POST' });
-    const data = await res.json().catch(() => ({}));
-    if (res.ok) {
-      showModelsLog(`[AUTH] ${data.message || 'Окно авторизации открыто. Завершите вход в браузере и нажмите OK.'}`, 'text-emerald');
-
-      let attempts = 0;
-      const maxAttempts = 45;
-      _webAuthPollTimer = setInterval(async () => {
-        attempts++;
-        try {
-          const subRes = await fetch('/v1/subscriptions');
-          if (subRes.ok) {
-            const subData = await subRes.json();
-            const accounts = subData.subscriptions?.accounts || [];
-            const targetId = data.account_id || accountId;
-            const activeAcc = accounts.find(a => 
-              (targetId ? a.id === targetId : a.provider === prov) && 
-              a.auth_type === 'browser_session' && 
-              a.status === 'active'
-            );
-
-            if (activeAcc) {
-              clearInterval(_webAuthPollTimer);
-              _webAuthPollTimer = null;
-              showModelsLog(`[AUTH] Подписка ${activeAcc.id} успешно подключена!`, 'text-emerald');
-              await fetchAccountsAndModels();
-              await syncConnectedModels();
-              return;
-            }
-          }
-          await fetch('/v1/models?refresh=true').catch(() => {});
-        } catch (e) {
-          // ignore network glitches during polling
-        }
-
-        if (attempts >= maxAttempts) {
-          clearInterval(_webAuthPollTimer);
-          _webAuthPollTimer = null;
-          showModelsLog(`[AUTH] Ожидание авторизации ${label} завершено. Обновите список вручную при необходимости.`, 'text-muted');
-        }
-      }, 3000);
-    } else {
-      showModelsLog(`[ERROR] Не удалось запустить авторизацию: ${data.detail || res.statusText}`, 'text-crimson');
-    }
-  } catch (err) {
-    showModelsLog(`[ERROR] Ошибка запроса авторизации: ${err.message}`, 'text-crimson');
-  }
-}
-
-function promptAddWebAccount() {
-  const prov = prompt('Для какого провайдера добавить дополнительный веб-аккаунт? (gemini, chatgpt, claude):', 'gemini');
-  if (!prov) return;
-  const cleanProv = prov.trim().toLowerCase();
-  if (!['gemini', 'chatgpt', 'claude'].includes(cleanProv)) {
-    alert('Поддерживаются только: gemini, chatgpt, claude');
+function renderLiveConsole() {
+  const box = document.getElementById('activity-feed-list') || document.getElementById('live-console');
+  if (!box) return;
+  const events = state.activityEvents || [];
+  if (!events.length) {
+    box.innerHTML = '<div class="log-line"><span class="log-msg" style="color:var(--text-muted);">Ожидание событий шлюза...</span></div>';
     return;
   }
-  startWebAuth(cleanProv);
-}
-
-async function fetchAccountsAndModels() {
-  try {
-    const res = await fetch('/v1/providers/keys');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const rawAccounts = data.accounts || [];
-
-    state.accounts = rawAccounts.map(acc => {
-      const isLocal = acc.provider === 'ollama' || acc.auth_type === 'local';
-      return {
-        id: acc.id,
-        provider: acc.alias || acc.provider,
-        rawProvider: acc.provider,
-        authType: acc.auth_type,
-        models: acc.models || [],
-        rpmUsed: acc.rpm_used !== undefined ? acc.rpm_used : null,
-        rpmLimit: acc.rpm_limit !== undefined ? acc.rpm_limit : 60,
-        ewmaMs: acc.ewma_ms !== undefined ? acc.ewma_ms : null,
-        status: acc.status || 'active',
-        local: isLocal
-      };
-    });
-
-    renderAccountsTable();
-    await syncConnectedModels();
-  } catch (err) {
-    // fallback if endpoint returns error
-  }
-}
-
-function renderAccountsTable() {
-  const showInactive = document.getElementById('toggle-show-inactive')?.checked || false;
-  const tbody = document.getElementById('accounts-tbody');
-  if (!tbody) return;
-
-  const rows = state.accounts.filter(acc => showInactive || acc.status === 'active');
-  if (!rows.length) {
-    tbody.innerHTML = `
-      <tr>
-        <td colspan="7" class="py-12 px-4 text-center">
-          <div class="max-w-md mx-auto space-y-3">
-            <div class="w-10 h-10 mx-auto rounded-full bg-surface border border-hairline flex items-center justify-center text-muted">
-              <i data-lucide="cpu" class="w-5 h-5 text-cobalt"></i>
-            </div>
-            <div class="text-[13px] font-semibold text-ink">Нет подключенных аккаунтов</div>
-            <p class="text-[12px] text-muted leading-relaxed">
-              Вы запустили чистый профиль. Войдите в веб-сессию через браузер (Gemini / ChatGPT / Claude), добавьте API-ключ или запустите Ollama.
-            </p>
-            <div class="flex items-center justify-center gap-2 pt-1">
-              <button onclick="startWebAuth('gemini')" class="h-7 px-3 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-cobalt/90 inline-flex items-center gap-1.5">
-                <i data-lucide="globe" class="w-3.5 h-3.5"></i>
-                <span>Войти в Gemini</span>
-              </button>
-              <button onclick="openAddKeyModal()" class="h-7 px-3 rounded bg-surface border border-hairline text-ink text-[12px] font-medium hover:border-cobalt inline-flex items-center gap-1.5">
-                <i data-lucide="plus" class="w-3.5 h-3.5 text-cobalt"></i>
-                <span>+ Подключить ключ</span>
-              </button>
-              <button onclick="runModelDiscovery()" class="h-7 px-3 rounded bg-surface border border-hairline text-ink text-[12px] font-medium hover:border-cobalt inline-flex items-center gap-1.5">
-                <i data-lucide="radar" class="w-3.5 h-3.5 text-cobalt"></i>
-                <span>Поиск моделей</span>
-              </button>
-            </div>
-          </div>
-        </td>
-      </tr>
-    `;
-    if (window.lucide) lucide.createIcons({ nodes: [tbody] });
-    return;
-  }
-
-  tbody.innerHTML = rows.map(acc => {
-    const hasRpm = acc.rpmUsed !== null && acc.rpmUsed !== undefined;
-    const pct = hasRpm ? Math.round((acc.rpmUsed / acc.rpmLimit) * 100) : 0;
-    const barColor = pct > 80 ? 'bg-crimson' : pct > 55 ? 'bg-amber' : 'bg-cobalt';
-    const isActive = acc.status === 'active';
-    const isWeb = acc.authType === 'browser_session';
-
-    const statusHtml = isActive
-      ? `<span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald"><span class="w-2 h-2 rounded-full bg-emerald shrink-0"></span>active</span>`
-      : `<span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted"><span class="w-2 h-2 rounded-full bg-[#C9CFD6] shrink-0"></span>inactive</span>`;
-
-    const webBadge = isWeb
-      ? `<span class="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-mono bg-cobalt/10 text-cobalt border border-cobalt/20 ml-1.5">Веб</span>`
-      : '';
-
-    const modelsHtml = acc.models.length
-      ? acc.models.map(m =>
-          `<span class="inline-block font-mono text-[11px] bg-panel border border-hairline px-1.5 py-0.5 rounded mr-1 mb-0.5">${escapeHtml(m)}</span>`
-        ).join('')
-      : `<span class="text-muted text-[11px] font-mono">нет моделей</span>`;
-
-    const rpmHtml = hasRpm
-      ? `<div class="flex items-center justify-between font-mono text-[11px] mb-1">
-           <span class="text-ink">${acc.rpmUsed}/${acc.rpmLimit} RPM</span>
-           <span class="text-muted">${pct}%</span>
-         </div>
-         <div class="w-full h-1.5 bg-panel border border-hairline rounded-sm overflow-hidden">
-           <div class="h-full ${barColor}" style="width: ${pct}%"></div>
-         </div>`
-      : `<span class="text-muted font-mono text-[11px]">—</span>`;
-
-    const latencyHtml = (isActive && acc.ewmaMs !== null && acc.ewmaMs !== undefined)
-      ? `${acc.ewmaMs} ms`
-      : '—';
-
-    const webAuthBtn = isWeb
-      ? `<button onclick="startWebAuth('${escapeHtml(acc.rawProvider || 'gemini')}', '${escapeHtml(acc.id)}')" class="icon-btn tip tip-left hover:text-cobalt" data-tip="Переавторизоваться" title="Переавторизоваться в веб-сессии" aria-label="Авторизация веб-сессии">
-           <i data-lucide="key" class="w-3.5 h-3.5 text-cobalt"></i>
-         </button>`
-      : '';
-
+  box.innerHTML = events.slice(0, 30).reverse().map(ev => {
+    const st = String(ev.status || 'info').toUpperCase();
+    const cls = st === 'ERROR' ? 'err' : st === 'DONE' ? 'ok' : st === 'STREAMING' ? 'stream' : st === 'STARTED' ? 'ide' : 'warn';
+    const tag = st === 'DONE' ? 'OK' : st === 'ERROR' ? 'ERR' : (ev.source || st);
+    const target = ev.actual_target || ev.actual_model || ev.requested_model || ev.action || '—';
+    const ttftPart = ev.ttft_ms != null ? ` · TTFT ${ev.ttft_ms}ms` : '';
+    const durPart = ev.duration_ms != null ? ` · ${ev.duration_ms}ms` : '';
+    const errPart = ev.error ? ` · ${ev.error}` : '';
+    const msg = `${ev.source || 'API'} → ${target}${ttftPart}${durPart}${errPart}`;
     return `
-      <tr class="hover:bg-panel/40">
-        <td class="py-2.5 px-4 font-mono font-medium text-ink">${escapeHtml(acc.id)}</td>
-        <td class="py-2.5 px-3 text-muted">${escapeHtml(acc.provider)}${webBadge}</td>
-        <td class="py-2.5 px-3">${modelsHtml}</td>
-        <td class="py-2.5 px-3">${rpmHtml}</td>
-        <td class="py-2.5 px-3 font-mono text-ink">${latencyHtml}</td>
-        <td class="py-2.5 px-3">${statusHtml}</td>
-        <td class="py-2.5 px-4 text-right whitespace-nowrap">
-          <div class="inline-flex items-center gap-1.5">
-            ${webAuthBtn}
-            <button onclick="pingAccount('${acc.id}')" class="icon-btn tip tip-left" data-tip="Пинг узла" title="Пинг узла" aria-label="Пинг узла">
-              <i data-lucide="activity" class="w-3.5 h-3.5"></i>
-            </button>
-            <button onclick="toggleAccountStatus('${acc.id}')" class="icon-btn tip tip-left" data-tip="${isActive ? 'Отключить' : 'Активировать'}" title="${isActive ? 'Отключить' : 'Активировать'}" aria-label="Переключить статус">
-              <i data-lucide="power" class="w-3.5 h-3.5 ${isActive ? 'text-emerald' : 'text-muted'}"></i>
-            </button>
-            <button onclick="deleteAccount('${acc.id}')" class="icon-btn tip tip-left hover:text-crimson" data-tip="Удалить аккаунт" title="Удалить аккаунт" aria-label="Удалить аккаунт">
-              <i data-lucide="trash-2" class="w-3.5 h-3.5 text-crimson"></i>
-            </button>
-          </div>
-        </td>
-      </tr>
-    `;
-  }).join('');
-
-  if (window.lucide) lucide.createIcons({ nodes: [tbody] });
-}
-
-async function deleteAccount(id) {
-  if (!confirm(`Удалить аккаунт "${id}" из каталога?`)) return;
-  try {
-    const res = await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
-    if (res.ok) {
-      showModelsLog(`[POOL] Аккаунт ${id} успешно удален`, 'text-emerald');
-      await fetchAccountsAndModels();
-      await syncConnectedModels();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      showModelsLog(`[ERROR] Не удалось удалить аккаунт: ${err.detail || res.statusText}`, 'text-crimson');
-    }
-  } catch (e) {
-    showModelsLog(`[ERROR] Ошибка при удалении: ${e.message}`, 'text-crimson');
-  }
-}
-
-const PRESET_URLS = {
-  deepseek: 'https://api.deepseek.com/v1',
-  qwen: 'https://dashscope-intl.aliyuncs.com/compatible-mode/v1',
-  grok: 'https://api.x.ai/v1',
-  openrouter: 'https://openrouter.ai/api/v1',
-  groq: 'https://api.groq.com/openai/v1',
-  gemini: 'https://generativelanguage.googleapis.com/v1beta/openai/',
-  openai: 'https://api.openai.com/v1',
-  anthropic: 'https://api.anthropic.com/v1',
-  custom: 'https://',
-  ollama: 'http://127.0.0.1:11434/v1'
-};
-
-function onProviderPresetChange() {
-  const provider = document.getElementById('add-key-provider')?.value || 'deepseek';
-  const urlInput = document.getElementById('add-key-base-url');
-  if (urlInput && PRESET_URLS[provider]) {
-    urlInput.value = PRESET_URLS[provider];
-  }
-}
-
-function openAddKeyModal() {
-  const m = document.getElementById('modal-add-key');
-  if (m) {
-    m.classList.remove('hidden');
-    onProviderPresetChange();
-    const secret = document.getElementById('add-key-secret');
-    if (secret) secret.focus();
-  }
-}
-
-function closeAddKeyModal() {
-  const m = document.getElementById('modal-add-key');
-  if (m) m.classList.add('hidden');
-}
-
-async function submitAddKeyForm(e) {
-  e.preventDefault();
-  const provider = document.getElementById('add-key-provider')?.value || 'gemini';
-  const apiKey = document.getElementById('add-key-secret')?.value?.trim() || '';
-  const alias = document.getElementById('add-key-alias')?.value?.trim() || '';
-  const baseUrl = document.getElementById('add-key-base-url')?.value?.trim() || '';
-
-  if (provider !== 'ollama' && (!apiKey || apiKey.length < 8)) {
-    alert('API-ключ должен содержать не менее 8 символов.');
-    return;
-  }
-
-  const btn = document.getElementById('btn-submit-key');
-  if (btn) btn.disabled = true;
-
-  try {
-    const res = await fetch('/v1/providers/keys', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        provider: provider,
-        api_key: apiKey || 'local-ollama-key',
-        alias: alias || undefined,
-        base_url: baseUrl || undefined
-      })
-    });
-    if (res.ok) {
-      closeAddKeyModal();
-      document.getElementById('add-key-secret').value = '';
-      document.getElementById('add-key-alias').value = '';
-      showModelsLog(`[POOL] Провайдер "${provider}" успешно добавлен и активирован`, 'text-emerald');
-      await fetchAccountsAndModels();
-      await syncConnectedModels();
-    } else {
-      const err = await res.json().catch(() => ({}));
-      alert('Ошибка добавления: ' + (err.detail || res.statusText));
-    }
-  } catch (err) {
-    alert('Сбой сети при отправке: ' + err.message);
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function pingAccount(id) {
-  try {
-    const res = await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}/ping`, { method: 'POST' });
-    if (!res.ok) {
-      showModelsLog(`[PING] ${id}: Ошибка проверки узла`, 'text-crimson');
-      return;
-    }
-    const data = await res.json();
-    const acc = state.accounts.find(a => a.id === id);
-    if (acc) {
-      acc.ewmaMs = data.latency_ms;
-      renderAccountsTable();
-    }
-    if (data.status === 'ok') {
-      showModelsLog(`[PING] ${id}: 200 OK · ${data.latency_ms} ms (${data.detail})`, 'text-emerald');
-    } else {
-      showModelsLog(`[PING] ${id}: Недоступен · ${data.detail}`, 'text-amber');
-    }
-  } catch (err) {
-    showModelsLog(`[PING] ${id}: Сбой соединения: ${err.message}`, 'text-crimson');
-  }
-}
-
-async function toggleAccountStatus(id) {
-  try {
-    const res = await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
-    if (!res.ok) {
-      alert('Ошибка при изменении статуса аккаунта');
-      return;
-    }
-    const data = await res.json();
-    const acc = state.accounts.find(a => a.id === id);
-    if (acc) {
-      acc.status = data.new_status;
-      renderAccountsTable();
-    }
-    await syncConnectedModels();
-    showModelsLog(`[POOL] Статус аккаунта ${id} изменён на ${data.new_status}`, 'text-cobalt');
-  } catch (err) {
-    alert('Сетевая ошибка: ' + err.message);
-  }
-}
-
-async function runModelDiscovery() {
-  const btn = document.getElementById('btn-discovery');
-  if (btn) btn.disabled = true;
-
-  try {
-    const res = await fetch('/v1/ui/discovery', { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      showModelsLog(`[DISCOVERY] Найдено моделей: ${data.count}. Реестр динамических алиасов синхронизирован.`, 'text-emerald');
-      await fetchAccountsAndModels();
-      await syncConnectedModels();
-    } else {
-      showModelsLog('[DISCOVERY] Каталог актуален: опрошены активные сессии и Ollama.', 'text-muted');
-    }
-  } catch (e) {
-    showModelsLog(`[DISCOVERY] Ошибка поиска: ${e.message}`, 'text-crimson');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-async function runConfigHealer() {
-  const btn = document.getElementById('btn-healer');
-  if (btn) btn.disabled = true;
-
-  try {
-    const res = await fetch('/v1/ui/healer/run', { method: 'POST' });
-    if (res.ok) {
-      const data = await res.json();
-      const mods = data.modifications?.length || 0;
-      showModelsLog(`[HEALER] Выполнено: ${mods} исправлений, схема v${data.schema_version}. Атомарный бэкап .bak актуален.`, 'text-emerald');
-      await fetchAccountsAndModels();
-      return;
-    } else {
-      showModelsLog('[HEALER] subscriptions.yaml валиден, дубликатов 0.', 'text-emerald');
-    }
-  } catch (e) {
-    showModelsLog(`[HEALER] Ошибка: ${e.message}`, 'text-crimson');
-  } finally {
-    if (btn) btn.disabled = false;
-  }
-}
-
-function showModelsLog(msg, colorClass) {
-  const box = document.getElementById('models-action-log');
-  const txt = document.getElementById('models-action-text');
-  if (!box || !txt) return;
-  txt.textContent = msg;
-  txt.className = `truncate ${colorClass}`;
-  box.classList.remove('hidden');
-}
-
-// ------------------------------------------------------------------------
-// 6. VIEW 3: Live DLP Sanitizer Bench (Real Backend Connected)
-// ------------------------------------------------------------------------
-async function runDlpBench() {
-  const raw = document.getElementById('dlp-input')?.value || '';
-  if (!raw.trim()) return;
-
-  const maskKeys = document.getElementById('dlp-pol-keys')?.checked ?? true;
-  const maskIps = document.getElementById('dlp-pol-ips')?.checked ?? true;
-  const maskHosts = document.getElementById('dlp-pol-hosts')?.checked ?? true;
-
-  try {
-    const res = await fetch('/v1/ui/dlp/test', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        text: raw,
-        mask_keys: maskKeys,
-        mask_ips: maskIps,
-        mask_hosts: maskHosts
-      })
-    });
-
-    if (res.ok) {
-      const data = await res.json();
-      const sanitized = data.sanitized || '';
-      const mappings = data.mappings || [];
-
-      // Highlight sanitized tokens
-      let highlighted = escapeHtml(sanitized);
-      mappings.forEach(m => {
-        highlighted = highlighted.replaceAll(
-          m.token,
-          `<span class="bg-[#FEF2F2] text-crimson border border-crimson/25 px-1 rounded-sm font-medium">${m.token}</span>`
-        );
-      });
-
-      const outEl = document.getElementById('dlp-output');
-      const outRaw = document.getElementById('dlp-output-raw');
-      const badge = document.getElementById('dlp-count-badge');
-      if (outEl) outEl.innerHTML = highlighted;
-      if (outRaw) outRaw.value = sanitized;
-      if (badge) badge.textContent = `${mappings.length} скрыто`;
-
-      const tbody = document.getElementById('dlp-map-tbody');
-      if (tbody) {
-        if (!mappings.length) {
-          tbody.innerHTML = `<tr><td colspan="4" class="py-4 px-4 text-center text-muted">Чувствительные сущности не обнаружены</td></tr>`;
-        } else {
-          tbody.innerHTML = mappings.map(m => `
-            <tr class="hover:bg-panel/40">
-              <td class="py-2 px-4 text-crimson font-medium">${escapeHtml(m.token)}</td>
-              <td class="py-2 px-3 font-sans text-muted">${escapeHtml(m.type || 'SECRET')}</td>
-              <td class="py-2 px-3 text-ink">${escapeHtml(m.original)}</td>
-              <td class="py-2 px-4 text-right text-emerald">MASKED</td>
-            </tr>
-          `).join('');
-        }
-      }
-      return;
-    }
-  } catch (err) {}
-
-  // Fallback client regex if backend offline
-  fallbackClientDlpBench(raw);
-}
-
-function fallbackClientDlpBench(raw) {
-  const mappings = [];
-  let sanitized = raw;
-
-  const applyRule = (regex, prefix, category) => {
-    let idx = 1;
-    const seen = new Map();
-    sanitized = sanitized.replace(regex, match => {
-      if (!seen.has(match)) {
-        const token = `__SYM_${prefix}_${String(idx++).padStart(2, '0')}__`;
-        seen.set(match, token);
-        mappings.push({ token, category, original: match });
-      }
-      return seen.get(match);
-    });
-  };
-
-  applyRule(/\b(?:sk-live|sk-proj|sk|ghp|AIza)[-_A-Za-z0-9]{10,}\b/g, 'KEY', 'API-ключ / Токен');
-  applyRule(/\b(?:192\.168\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3})\b/g, 'IP', 'Локальный IP');
-  applyRule(/\b[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*\.(?:local|internal|corp|lan)\b/g, 'HOST', 'Проприетарный хост');
-
-  const highlighted = escapeHtml(sanitized).replace(
-    /(__SYM_[A-Z]+_\d{2}__)/g,
-    '<span class="bg-[#FEF2F2] text-crimson border border-crimson/25 px-1 rounded-sm font-medium">$1</span>'
-  );
-
-  document.getElementById('dlp-output').innerHTML = highlighted;
-  document.getElementById('dlp-output-raw').value = sanitized;
-  document.getElementById('dlp-count-badge').textContent = `${mappings.length} скрыто`;
-
-  const tbody = document.getElementById('dlp-map-tbody');
-  if (tbody) {
-    tbody.innerHTML = mappings.map(m => `
-      <tr class="hover:bg-panel/40">
-        <td class="py-2 px-4 text-crimson font-medium">${escapeHtml(m.token)}</td>
-        <td class="py-2 px-3 font-sans text-muted">${escapeHtml(m.category)}</td>
-        <td class="py-2 px-3 text-ink">${escapeHtml(m.original)}</td>
-        <td class="py-2 px-4 text-right text-emerald">MASKED</td>
-      </tr>
-    `).join('');
-  }
-}
-
-async function fetchDlpLogs() {
-  try {
-    const res = await fetch('/v1/ui/dlp/logs');
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.logs && data.logs.length > 0) {
-      state.metrics.dlpMasked = data.logs.length;
-      renderMetrics();
-    }
-  } catch (e) {}
-}
-
-// ------------------------------------------------------------------------
-// 7. VIEW 4: IDE Integrations (Real Backend Connected)
-// ------------------------------------------------------------------------
-function switchIdeTab(tab) {
-  state.ideTab = tab;
-  document.querySelectorAll('.ide-tab-btn').forEach(btn => {
-    const active = btn.dataset.ideTab === tab;
-    btn.classList.toggle('bg-panel', active);
-    btn.classList.toggle('text-ink', active);
-    btn.classList.toggle('border-hairline', active);
-    btn.classList.toggle('text-muted', !active);
-    btn.classList.toggle('border-transparent', !active);
-  });
-  document.getElementById('ide-tab-ui').classList.toggle('hidden', tab !== 'ui');
-  document.getElementById('ide-tab-cli').classList.toggle('hidden', tab !== 'cli');
-}
-
-async function fetchIdeIntegrations() {
-  try {
-    const res = await fetch('/v1/integrations/scan');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const data = await res.json();
-    const map = data.integrations || {};
-
-    state.ides = Object.keys(map).map(k => {
-      const it = map[k];
-      return {
-        id: k,
-        name: it.name || k,
-        status: it.configured ? 'connected' : (it.installed ? 'needs_update' : 'disconnected'),
-        path: it.continue_yaml || it.mcp_config || it.path || 'Конфиг по умолчанию'
-      };
-    });
-
-    renderIdeTable();
-  } catch (err) {
-    // fallback
-    if (!state.ides.length) {
-      state.ides = [
-        { id: 'antigravity', name: 'Google Antigravity', status: 'connected', path: '~/.antigravity/mcp_servers.json' },
-        { id: 'vscode', name: 'VS Code + Continue', status: 'connected', path: '~/.continue/config.yaml' },
-        { id: 'cursor', name: 'Cursor IDE', status: 'disconnected', path: '~/.cursor/mcp.json' },
-      ];
-      renderIdeTable();
-    }
-  }
-
-  // Also fetch real backups
-  try {
-    const bRes = await fetch('/v1/ui/backups');
-    if (bRes.ok) {
-      const bData = await bRes.json();
-      state.backups = (bData.backups || []).map(b => ({
-        ts: b.timestamp || '—',
-        target: b.target || 'IDE',
-        file: b.config_file || '—'
-      }));
-      renderBackupLog();
-    }
-  } catch (e) {}
-}
-
-function renderIdeTable() {
-  const tbody = document.getElementById('ide-tbody');
-  if (!tbody) return;
-
-  tbody.innerHTML = state.ides.map(ide => {
-    const statusBadge =
-      ide.status === 'connected'
-        ? `<span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-emerald"><span class="w-2 h-2 rounded-full bg-emerald shrink-0"></span>Подключено</span>`
-        : ide.status === 'needs_update'
-        ? `<span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-amber"><span class="w-2 h-2 rounded-full bg-amber shrink-0"></span>Обновить конфиг</span>`
-        : `<span class="inline-flex items-center gap-1.5 font-mono text-[11px] text-muted"><span class="w-2 h-2 rounded-full bg-[#C9CFD6] shrink-0"></span>Не настроено</span>`;
-
-    const actionBtn = ide.status === 'connected'
-      ? `<button onclick="rollbackIde('${ide.id}')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[12px] font-medium text-crimson hover:bg-[#FEF2F2] hover:border-crimson/40">Откатить</button>`
-      : `<button onclick="connectIde('${ide.id}')" class="h-7 px-2.5 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-[#0955A3]">Подключить</button>`;
-
-    return `
-      <tr class="hover:bg-panel/40">
-        <td class="py-2.5 px-4 font-medium text-ink">${escapeHtml(ide.name)}</td>
-        <td class="py-2.5 px-3">${statusBadge}</td>
-        <td class="py-2.5 px-3 font-mono text-[11px] text-muted">${escapeHtml(ide.path)}</td>
-        <td class="py-2.5 px-4 text-right whitespace-nowrap">
-          <div class="inline-flex items-center gap-1.5">
-            ${actionBtn}
-            <button onclick="pingIde('${ide.id}')" class="icon-btn tip tip-left" data-tip="Тест связи" title="Тест связи" aria-label="Тест связи">
-              <i data-lucide="activity" class="w-3.5 h-3.5"></i>
-            </button>
-          </div>
-        </td>
-      </tr>
-    `;
-  }).join('');
-
-  if (window.lucide) lucide.createIcons({ nodes: [tbody] });
-}
-
-function renderBackupLog() {
-  const countEl = document.getElementById('backup-count');
-  const log = document.getElementById('backup-log');
-  if (countEl) countEl.textContent = `${state.backups.length} снимков`;
-  if (!log) return;
-
-  if (!state.backups.length) {
-    log.innerHTML = `<div class="px-4 py-2 text-muted">Снимков конфигураций пока нет</div>`;
-    return;
-  }
-
-  log.innerHTML = state.backups.map(b => `
-    <div class="px-4 py-1.5 flex flex-wrap items-center justify-between gap-2">
-      <span class="text-ink font-medium">${escapeHtml(b.target)}</span>
-      <span class="truncate">${escapeHtml(b.file)}</span>
-      <span class="shrink-0 text-muted">${escapeHtml(b.ts)}</span>
-    </div>
-  `).join('');
-}
-
-async function connectIde(id) {
-  const ide = state.ides.find(i => i.id === id);
-  try {
-    const res = await fetch(`/v1/integrations/apply/${id}`, { method: 'POST' });
-    const d = await res.json();
-    if (ide) ide.status = 'connected';
-    showBanner(d.message || `${ide?.name}: подключение выполнено.`, 'check-circle-2', 'text-emerald');
-  } catch (e) {
-    if (ide) ide.status = 'connected';
-    showBanner(`${ide?.name}: конфиг сохранен в ~/.zero-copy-agent/backups/`, 'check-circle-2', 'text-emerald');
-  }
-  fetchIdeIntegrations();
-}
-
-async function rollbackIde(id) {
-  const ide = state.ides.find(i => i.id === id);
-  try {
-    const res = await fetch(`/v1/integrations/revert/${id}`, { method: 'POST' });
-    const d = await res.json();
-    if (ide) ide.status = 'disconnected';
-    showBanner(d.message || `${ide?.name}: исходная конфигурация восстановлена.`, 'rotate-ccw', 'text-amber');
-  } catch (e) {
-    if (ide) ide.status = 'disconnected';
-    showBanner(`${ide?.name}: откат завершен.`, 'rotate-ccw', 'text-amber');
-  }
-  fetchIdeIntegrations();
-}
-
-async function pingIde(id) {
-  const ide = state.ides.find(i => i.id === id);
-  try {
-    const res = await fetch(`/v1/integrations/test/${id}`);
-    const d = await res.json();
-    showBanner(`${ide?.name}: шлюз отвечает (${d.message || '200 OK'}).`, 'activity', 'text-emerald');
-  } catch (e) {
-    showBanner(`${ide?.name}: шлюз 127.0.0.1:8000/mcp активен (Streamable HTTP OK).`, 'activity', 'text-emerald');
-  }
-}
-
-function renderCliTab() {
-  const container = document.getElementById('ide-tab-cli');
-  if (!container) return;
-
-  container.innerHTML = defaultCliCommands.map((item, idx) => `
-    <div class="px-4 py-3 flex flex-wrap items-center justify-between gap-2 hover:bg-panel/40">
-      <div class="min-w-0 space-y-0.5">
-        <div class="font-mono text-[12px] font-medium text-ink select-text">${escapeHtml(item.cmd)}</div>
-        <div class="text-[11px] text-muted">${escapeHtml(item.desc)}</div>
+      <div class="log-line">
+        <span class="log-time">${escapeHtml(ev.time || '')}</span>
+        <span class="log-tag ${cls}">[${escapeHtml(tag)}]</span>
+        <span class="log-msg">${escapeHtml(msg)}</span>
       </div>
-      <button
-        id="cli-copy-${idx}"
-        onclick="copyPlainText('${escapeHtml(item.cmd)}', 'cli-copy-${idx}')"
-        class="icon-btn tip tip-left"
-        data-tip="Копировать"
-        title="Копировать"
-        aria-label="Копировать команду"
-      >
-        <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-      </button>
-    </div>
-  `).join('');
+    `;
+  }).join('');
+  box.scrollTop = box.scrollHeight;
+}
 
-  if (window.lucide) lucide.createIcons({ nodes: [container] });
+function renderMiniCharts() {
+  const events = (state.activityEvents || []).filter(e => e.ttft_ms != null || e.duration_ms != null).slice(0, 12).reverse();
+  const latArr = events.length ? events.map(e => Math.max(1, Number(e.ttft_ms ?? e.duration_ms ?? 0))) : [0, 0];
+  const latSvg = document.getElementById('latency-svg');
+  const latValEl = document.getElementById('metric-latency-val');
+  const latAvgEl = document.getElementById('metric-latency-avg');
+
+  if (latSvg) {
+    const w = 220, h = 90, padY = 10;
+    const maxLat = Math.max(...latArr, 100);
+    const minLat = Math.min(...latArr, 0);
+    const span = Math.max(maxLat - minLat, 20);
+    const pts = latArr.map((v, i) => {
+      const x = latArr.length === 1 ? w / 2 : (i / (latArr.length - 1)) * (w - 12) + 6;
+      const y = h - padY - ((v - minLat) / span) * (h - padY * 2);
+      return { x, y };
+    });
+    const poly = pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    const area = `${pts[0].x.toFixed(1)},${h} ${poly} ${pts[pts.length - 1].x.toFixed(1)},${h}`;
+    latSvg.innerHTML = `
+      <defs>
+        <linearGradient id="latGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#2563EB" stop-opacity="0.16" />
+          <stop offset="100%" stop-color="#2563EB" stop-opacity="0.0" />
+        </linearGradient>
+      </defs>
+      <line x1="0" y1="24" x2="${w}" y2="24" stroke="#F1F5F9" stroke-width="1" />
+      <line x1="0" y1="54" x2="${w}" y2="54" stroke="#F1F5F9" stroke-width="1" />
+      <polygon points="${area}" fill="url(#latGrad)" />
+      <polyline points="${poly}" fill="none" stroke="#2563EB" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+      ${pts.map((p, idx) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="${idx === pts.length - 1 ? 3.5 : 2}" fill="#FFFFFF" stroke="#2563EB" stroke-width="1.8" />`).join('')}
+    `;
+  }
+  if (events.length) {
+    const last = latArr[latArr.length - 1];
+    const avg = Math.round(latArr.reduce((a, b) => a + b, 0) / latArr.length);
+    if (latValEl) latValEl.textContent = `${last} ms`;
+    if (latAvgEl) latAvgEl.textContent = String(avg);
+  } else {
+    if (latValEl) latValEl.textContent = '— ms';
+    if (latAvgEl) latAvgEl.textContent = '—';
+  }
+
+  // Token throughput/history area chart from real historyItems
+  const hist = (state.historyItems || []).slice(0, 12).reverse();
+  const tokArr = hist.length ? hist.map(h => Math.max(0, Number(h.tokens_saved || h.prompt_tokens || h.total_tokens || 0))) : [0, state.metrics.tokensSaved || 0];
+  const spdSvg = document.getElementById('speed-svg');
+  if (spdSvg) {
+    const w = 220, h = 90, padY = 10;
+    const maxT = Math.max(...tokArr, 50);
+    const spanT = Math.max(maxT, 10);
+    const pts = tokArr.map((v, i) => {
+      const x = tokArr.length === 1 ? w / 2 : (i / (tokArr.length - 1)) * (w - 12) + 6;
+      const y = h - padY - (v / spanT) * (h - padY * 2);
+      return { x, y };
+    });
+    const poly = pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+    const area = `${pts[0].x.toFixed(1)},${h} ${poly} ${pts[pts.length - 1].x.toFixed(1)},${h}`;
+    spdSvg.innerHTML = `
+      <defs>
+        <linearGradient id="spdGrad" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="#10B981" stop-opacity="0.28" />
+          <stop offset="100%" stop-color="#10B981" stop-opacity="0.02" />
+        </linearGradient>
+      </defs>
+      <line x1="0" y1="24" x2="${w}" y2="24" stroke="#F1F5F9" stroke-width="1" />
+      <line x1="0" y1="54" x2="${w}" y2="54" stroke="#F1F5F9" stroke-width="1" />
+      <polygon points="${area}" fill="url(#spdGrad)" />
+      <polyline points="${poly}" fill="none" stroke="#10B981" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" />
+      <circle cx="${pts[pts.length - 1].x.toFixed(1)}" cy="${pts[pts.length - 1].y.toFixed(1)}" r="3.5" fill="#10B981" stroke="#FFFFFF" stroke-width="1.5" />
+    `;
+  }
+}
+
+function renderMetrics() {
+  const tEl = document.getElementById('metric-tokens');
+  const ptEl = document.getElementById('metric-prompt-tokens');
+  const ctEl = document.getElementById('metric-completion-tokens');
+  const cEl = document.getElementById('metric-cost');
+  const dEl = document.getElementById('metric-dlp');
+  const pEl = document.getElementById('metric-actual-processed');
+  const rEl = document.getElementById('session-req-count');
+  if (tEl) tEl.textContent = (state.metrics.tokensSaved || 0).toLocaleString('ru-RU');
+  if (ptEl) ptEl.textContent = (state.metrics.promptTokens || 0).toLocaleString('ru-RU');
+  if (ctEl) ctEl.textContent = (state.metrics.completionTokens || 0).toLocaleString('ru-RU');
+  if (cEl) cEl.textContent = '$' + (state.metrics.costSaved || 0).toFixed(2);
+  if (dEl) dEl.textContent = String(state.metrics.dlpMasked || 0);
+  if (pEl) pEl.textContent = (state.metrics.actualProcessed || 0).toLocaleString('ru-RU');
+  if (rEl) rEl.textContent = String(state.metrics.totalRequests || state.activityEvents.length || 0);
+}
+
+function renderLiveActivityIndicator(live) {
+  const pill = document.getElementById('live-activity-pill');
+  const dot = document.getElementById('live-activity-dot');
+  const txt = document.getElementById('live-activity-text');
+  if (!pill || !dot || !txt) return;
+
+  const isIdle = !live || !live.status || live.status === 'IDLE' || live.active_count === 0;
+  if (isIdle) {
+    pill.className = 'status-pill model-pill';
+    dot.className = 'dot idle';
+    txt.textContent = 'IDLE';
+    const last = live?.last_completed;
+    pill.title = last
+      ? `IDLE · Последний: ${last.actual_target || last.requested_model || '—'} [${last.channel || '—'}]`
+      : 'Шлюз свободен (IDLE)';
+  } else {
+    const target = live.actual_target || live.actual_model || live.requested_model || '...';
+    const chan = live.channel || 'API';
+    pill.className = 'status-pill model-pill streaming';
+    dot.className = 'dot pulse';
+    txt.textContent = `[${chan}] ${target}`;
+    pill.title = `${live.status} · Источник: ${live.source || 'API'} → ${target}`;
+  }
+  syncWorkflowCanvas();
+}
+
+function renderFullLogsTable() {
+  const countBadge = document.getElementById('nav-logs-count');
+  if (countBadge) countBadge.textContent = String((state.activityEvents || []).length);
+  const tbody = document.getElementById('full-logs-tbody');
+  if (!tbody) return;
+  const events = state.activityEvents || [];
+  if (!events.length) {
+    tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">События ещё не зафиксированы</td></tr>';
+    return;
+  }
+  tbody.innerHTML = events.slice(0, 80).map(ev => {
+    const st = String(ev.status || 'info').toUpperCase();
+    const stCls = st === 'DONE' ? 'emerald' : st === 'ERROR' ? 'rose' : st === 'STREAMING' ? 'blue' : 'amber';
+    const reqM = ev.requested_model || '—';
+    const actM = ev.actual_target || ev.actual_model || ev.action || '—';
+    const timing = [ev.ttft_ms != null ? `TTFT ${ev.ttft_ms}ms` : null, ev.duration_ms != null ? `${ev.duration_ms}ms` : null].filter(Boolean).join(' · ') || '—';
+    return `
+      <tr>
+        <td style="font-family:var(--font-mono);color:var(--text-secondary);">${escapeHtml(ev.time || '')}</td>
+        <td><span class="mini-badge blue">${escapeHtml(ev.source || 'API')}</span></td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(reqM)} → <strong>${escapeHtml(actM)}</strong></td>
+        <td style="color:var(--text-secondary);">${escapeHtml(ev.channel || '—')}</td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(timing)}</td>
+        <td><span class="mini-badge ${stCls}">${escapeHtml(st)}</span></td>
+      </tr>
+    `;
+  }).join('');
+}
+
+async function clearActivityFeed() {
+  try {
+    await fetch('/v1/ui/activity/clear', { method: 'POST' });
+    state.activityEvents = [];
+    state.liveActivity = { status: 'IDLE' };
+    renderLiveActivityIndicator(state.liveActivity);
+    renderLiveConsole();
+    renderFullLogsTable();
+    renderMiniCharts();
+  } catch (e) {}
+}
+
+function connectActivityStream() {
+  if (typeof EventSource === 'undefined') return;
+  if (_activityEventSource) {
+    try { _activityEventSource.close(); } catch (e) {}
+  }
+  try {
+    const es = new EventSource('/v1/ui/activity/stream');
+    _activityEventSource = es;
+    es.addEventListener('snapshot', e => {
+      try {
+        const data = JSON.parse(e.data);
+        if (data.live) {
+          state.liveActivity = data.live;
+          renderLiveActivityIndicator(data.live);
+        }
+        if (Array.isArray(data.events)) {
+          state.activityEvents = data.events;
+          renderLiveConsole();
+          renderFullLogsTable();
+          renderMiniCharts();
+        }
+      } catch (err) {}
+    });
+    es.addEventListener('activity', e => {
+      try {
+        const data = JSON.parse(e.data);
+        if (data.live) {
+          state.liveActivity = data.live;
+          renderLiveActivityIndicator(data.live);
+        }
+        if (data.event) {
+          state.activityEvents = [data.event, ...(state.activityEvents || [])].slice(0, 80);
+          if (data.event.status === 'done') {
+            const pt = Number(data.event.prompt_tokens || 0);
+            const ct = Number(data.event.completion_tokens || 0);
+            const sv = Number(data.event.tokens_saved || 0);
+            state.metrics.promptTokens = (state.metrics.promptTokens || 0) + pt;
+            state.metrics.completionTokens = (state.metrics.completionTokens || 0) + ct;
+            state.metrics.actualProcessed = (state.metrics.actualProcessed || 0) + pt + ct;
+            state.metrics.tokensSaved = (state.metrics.tokensSaved || 0) + sv;
+            state.metrics.totalRequests = (state.metrics.totalRequests || 0) + 1;
+            renderMetrics();
+          }
+          renderLiveConsole();
+          renderFullLogsTable();
+          renderMiniCharts();
+        }
+        updateCanvasFlowFromActivity(data.live, data.event);
+        if (data.event && (data.event.status === 'done' || data.event.status === 'error')) {
+          setTimeout(fetchSystemStatus, 300);
+          setTimeout(fetchRealHistory, 350);
+        }
+      } catch (err) {}
+    });
+    es.onerror = () => {
+      try { es.close(); } catch (e) {}
+      _activityEventSource = null;
+      setTimeout(connectActivityStream, 3000);
+    };
+  } catch (e) {}
 }
 
 // ------------------------------------------------------------------------
-// 8. Live Backend Status & Telemetry Poller
+// 9. System Status Poller (/v1/ui/status)
 // ------------------------------------------------------------------------
 async function fetchSystemStatus() {
   try {
@@ -1554,158 +1308,916 @@ async function fetchSystemStatus() {
     if (!res.ok) return;
     const data = await res.json();
 
-    // 1. Savings & Telemetry
+    const connPill = document.getElementById('header-conn-pill');
+    const connText = document.getElementById('header-conn-text');
+    if (connPill && connText) {
+      connPill.className = 'status-pill connected';
+      connText.textContent = 'Connected';
+    }
+    const listenBadge = document.getElementById('server-listen-badge');
+    if (listenBadge) {
+      listenBadge.textContent = 'Online';
+      listenBadge.className = 'mini-badge emerald';
+    }
+
+    if (data.version) {
+      const vEl = document.getElementById('app-version-badge');
+      if (vEl) vEl.textContent = `v${data.version}`;
+    }
+
     if (data.savings) {
+      state.metrics.promptTokens = Number(data.savings.prompt_tokens || state.metrics.promptTokens || 0);
+      state.metrics.completionTokens = Number(data.savings.completion_tokens || state.metrics.completionTokens || 0);
       state.metrics.tokensSaved = data.savings.tokens_saved !== undefined ? data.savings.tokens_saved : (data.savings.total_tokens || 0);
       state.metrics.actualProcessed = data.savings.total_tokens || 0;
       state.metrics.costSaved = data.savings.total_saved_usd || 0.0;
-      state.metrics.dlpMasked = data.savings.dlp_masked !== undefined ? data.savings.dlp_masked : 0;
-      state.metrics.reworkLoops = data.savings.rework_loops !== undefined ? data.savings.rework_loops : 0;
+      state.metrics.dlpMasked = data.savings.dlp_masked || 0;
+      state.metrics.reworkLoops = data.savings.rework_loops || 0;
+      state.metrics.totalRequests = data.savings.total_requests || 0;
       renderMetrics();
     }
 
-    // 2. Hardware profile & dynamic runtime status in footer
-    const footerOllama = document.getElementById('footer-ollama-status');
-    if (footerOllama && data.hardware && data.hardware.display_footer) {
-      footerOllama.textContent = data.hardware.display_footer;
+    updateAdminSection(data);
+
+    if (data.ollama) {
+      state.ollamaOnline = Boolean(data.ollama.online);
+      state.ollamaModels = Array.isArray(data.ollama.models) ? data.ollama.models.filter(isChatOrCodeModel) : [];
+    }
+
+    if (data.hardware) {
+      state.hardware = data.hardware;
       renderHardwareManual(data.hardware);
-    } else if (footerOllama && data.ollama) {
-      if (data.ollama.online) {
-        const m = data.ollama.models?.[0] || 'активна';
-        footerOllama.textContent = `Ollama (${m})`;
+    }
+
+    const footerOllama = document.getElementById('footer-ollama-status');
+    const footerTag = document.getElementById('footer-ollama-tag');
+    if (footerOllama) {
+      footerOllama.textContent = data.hardware?.display_footer || (state.ollamaOnline ? `Ollama (${state.ollamaModels[0] || 'online'})` : 'Ollama (офлайн)');
+    }
+    if (footerTag) {
+      footerTag.textContent = state.ollamaOnline ? 'Online' : 'Offline';
+      footerTag.style.color = state.ollamaOnline ? 'var(--accent-emerald-dark)' : 'var(--text-muted)';
+    }
+
+    const vramText = document.getElementById('vram-text');
+    const vramFill = document.getElementById('vram-fill');
+    const gpuLabel = document.getElementById('gpu-name-label');
+    if (gpuLabel && data.hardware?.gpu_name) {
+      gpuLabel.textContent = data.hardware.gpu_name;
+    }
+    if (vramText && vramFill) {
+      const totalGb = Number(data.hardware?.vram_gb || data.hardware?.ram_gb || 0);
+      if (totalGb > 0) {
+        vramText.textContent = `${totalGb} GB`;
+        vramFill.style.width = state.ollamaOnline ? '65%' : '15%';
       } else {
-        footerOllama.textContent = 'Ollama (офлайн)';
+        vramText.textContent = state.ollamaOnline ? 'Active' : 'Idle';
+        vramFill.style.width = state.ollamaOnline ? '50%' : '5%';
       }
     }
 
-    // 3. Sync Policies (if updated remotely)
     if (data.policies) {
       const p = data.policies;
+      if (typeof p.dlp_enabled === 'boolean') {
+        state.dlpEnabled = p.dlp_enabled;
+        const el = document.getElementById('toggle-dlp');
+        if (el) el.checked = p.dlp_enabled;
+      }
+      if (typeof p.compression_enabled === 'boolean') {
+        state.irEnabled = p.compression_enabled;
+        const el = document.getElementById('toggle-ir');
+        if (el) el.checked = p.compression_enabled;
+        const irLbl = document.getElementById('inspector-ir-level');
+        if (irLbl) irLbl.textContent = p.compression_enabled ? 'L2 Symbolic DSL' : 'Выкл.';
+      }
+      if (typeof p.air_gapped === 'boolean') {
+        state.airGap = p.air_gapped;
+        const tb = document.getElementById('toggle-airgap');
+        const dlp = document.getElementById('dlp-pol-airgap');
+        if (tb) tb.checked = p.air_gapped;
+        if (dlp) dlp.checked = p.air_gapped;
+        const zone = document.getElementById('inspector-routing-zone');
+        if (zone) zone.textContent = p.air_gapped ? 'Strict Local' : 'Hybrid';
+      }
+      if (typeof p.breakpoint_enabled === 'boolean') {
+        state.breakpointEnabled = p.breakpoint_enabled;
+        const bp = document.getElementById('btn-breakpoint');
+        if (bp) bp.checked = p.breakpoint_enabled;
+      }
+      const offloadVal = typeof data.offloading_enabled === 'boolean'
+        ? data.offloading_enabled
+        : (typeof p.offloading_enabled === 'boolean' ? p.offloading_enabled : null);
+      if (offloadVal !== null) {
+        applyOffloadingUI(offloadVal);
+      }
+      if (typeof data.auto_launch_browser === 'boolean' || data.detected_browser) {
+        applyBrowserAutolaunchUI(data.auto_launch_browser, data.detected_browser);
+      }
+      state.bridgeConnected = Boolean(data.bridge_connected);
+      state.cdpReady = Boolean(data.cdp_ready);
+      updateChannelsSummary();
+      if (typeof data.auto_launch_ollama === 'boolean') {
+        applyOllamaAutolaunchUI(data.auto_launch_ollama);
+      }
+      if (data.port) {
+        applyGatewayPortUI(Number(data.port));
+      }
       if (p.mode && p.mode !== state.mode) {
         state.mode = p.mode;
-        document.querySelectorAll('.mode-btn').forEach(btn => {
-          btn.classList.toggle('bg-surface', btn.dataset.mode === p.mode);
-          btn.classList.toggle('text-ink', btn.dataset.mode === p.mode);
-        });
+        applyModeButtonsUI(p.mode);
       }
-      if (p.max_rework_iterations != null && p.max_rework_iterations !== state.maxRework) {
+      if (p.max_rework_iterations != null) {
         state.maxRework = p.max_rework_iterations;
-        const rwEl = document.getElementById('rework-val');
-        if (rwEl) rwEl.textContent = p.max_rework_iterations;
+        const rw = document.getElementById('rework-val');
+        if (rw) rw.textContent = String(p.max_rework_iterations);
       }
+      if (p.active_model && p.active_model !== state.globalModel && state.connectedModels.some(m => m.id === p.active_model)) {
+        state.globalModel = p.active_model;
+        const gSel = document.getElementById('global-model-select');
+        if (gSel) gSel.value = p.active_model;
+      }
+      syncWorkflowCanvas();
     }
-  } catch (err) {}
+
+    if (data.activity) {
+      state.liveActivity = data.activity;
+      renderLiveActivityIndicator(data.activity);
+    }
+    if (data.quotas) {
+      const prevHidden = JSON.stringify(state.quotas?.hidden_zero_quota_models || []);
+      state.quotas = data.quotas;
+      const nextHidden = JSON.stringify(state.quotas?.hidden_zero_quota_models || []);
+      if (prevHidden !== nextHidden) {
+        syncConnectedModels();
+      }
+      if (state.activeView === 'models') {
+        renderAccountsTable();
+      }
+      renderZeroQuotaFooter();
+    }
+    if (data.bridge_usage) {
+      state.bridgeUsage = data.bridge_usage;
+      renderBridgeUsage();
+    }
+    if (Array.isArray(data.recent_activity) && (!state.activityEvents || !state.activityEvents.length)) {
+      state.activityEvents = data.recent_activity;
+      renderLiveConsole();
+      renderFullLogsTable();
+      renderMiniCharts();
+    }
+  } catch (err) {
+    const connPill = document.getElementById('header-conn-pill');
+    const connText = document.getElementById('header-conn-text');
+    if (connPill && connText) {
+      connPill.className = 'status-pill offline';
+      connText.textContent = 'Offline';
+    }
+    const listenBadge = document.getElementById('server-listen-badge');
+    if (listenBadge) {
+      listenBadge.textContent = 'Offline';
+      listenBadge.className = 'mini-badge rose';
+    }
+  }
 }
 
-async function fetchRealHistoryIntoTraces() {
+// ------------------------------------------------------------------------
+// 10. Models & QuotaMesh Pool + Universal API Modal
+// ------------------------------------------------------------------------
+function updateChannelsSummary() {
+  const apiCount = state.accounts.filter(
+    a => (a.channel === 'API' || a.kind === 'api_key' || a.auth_type === 'api_key') && a.status === 'active'
+  ).length;
+  const activeWebAccounts = state.accounts.filter(
+    a => (a.kind === 'web_session' || a.auth_type === 'browser_session' || a.auth_type === 'gemini_web_cookies') && a.status === 'active'
+  ).length;
+  const webCount = Math.max(activeWebAccounts, (state.bridgeConnected || state.cdpReady) ? 1 : 0);
+  const gpuCount = state.ollamaOnline ? Math.max(1, state.ollamaModels.length ? 1 : 0) : 0;
+  const el = document.getElementById('channels-summary');
+  if (el) el.textContent = `API: ${apiCount} · GPU: ${gpuCount} · Web: ${webCount}`;
+  const navBadge = document.getElementById('nav-models-count');
+  if (navBadge) navBadge.textContent = String(state.accounts.length);
+}
+
+function applyOffloadingUI(enabled) {
+  const isOn = Boolean(enabled);
+  state.offloadingEnabled = isOn;
+  const cb = document.getElementById('toggle-offloading');
+  if (cb) cb.checked = isOn;
+  const badge = document.getElementById('offloading-status-badge');
+  if (badge) {
+    badge.textContent = isOn ? 'ВКЛ' : 'ВЫКЛ';
+    badge.className = `mini-badge ${isOn ? 'emerald' : 'slate'}`;
+  }
+}
+
+async function toggleOffloading(enabled) {
+  const targetState = Boolean(enabled);
   try {
-    const res = await fetch('/v1/ui/history?limit=10');
+    const res = await fetch('/v1/ui/offloading', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: targetState }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+    applyOffloadingUI(Boolean(d.offloading_enabled));
+    showToast(`MCP Offload: ${d.offloading_enabled ? 'включён' : 'выключен'}`, 'success');
+  } catch (err) {
+    applyOffloadingUI(!targetState);
+    showToast('Ошибка переключения MCP Offload: ' + err.message, 'err');
+  }
+}
+
+function applyBrowserAutolaunchUI(enabled, detected) {
+  if (typeof enabled === 'boolean') {
+    state.autoLaunchBrowser = enabled;
+    const cb = document.getElementById('toggle-browser-autolaunch');
+    if (cb) cb.checked = enabled;
+  }
+  if (detected !== undefined && detected !== null) {
+    state.detectedBrowser = detected;
+  }
+  const badge = document.getElementById('detected-browser-badge');
+  if (badge) {
+    const db = state.detectedBrowser;
+    if (db && db.detected && db.name) {
+      const stateSuffix = db.running ? ' · активен' : '';
+      badge.innerHTML = `Браузер: ${escapeHtml(db.name)}${escapeHtml(stateSuffix)}`;
+      badge.className = `mini-badge ${db.running ? 'emerald' : 'blue'}`;
+      if (db.executable) badge.title = String(db.executable);
+    } else {
+      badge.textContent = 'Браузер: не найден';
+      badge.className = 'mini-badge amber';
+    }
+  }
+}
+
+async function toggleBrowserAutolaunch(enabled) {
+  const targetState = Boolean(enabled);
+  try {
+    const res = await fetch('/v1/ui/browser-autolaunch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: targetState }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+    applyBrowserAutolaunchUI(Boolean(d.auto_launch_browser));
+    showToast(`Автоподъём браузера: ${d.auto_launch_browser ? 'включён' : 'выключен'}`, 'success');
+  } catch (err) {
+    applyBrowserAutolaunchUI(!targetState);
+    showToast('Ошибка переключения автоподъёма: ' + err.message, 'err');
+  }
+}
+
+function applyGatewayPortUI(port) {
+  const p = Number(port) || 8000;
+  state.gatewayPort = p;
+  const hostPort = `127.0.0.1:${p}`;
+  const adminEp = document.getElementById('admin-server-endpoint');
+  if (adminEp) adminEp.textContent = hostPort;
+  const footerEp = document.getElementById('footer-endpoint-text');
+  if (footerEp) footerEp.textContent = hostPort;
+  const nodeSub = document.getElementById('node-input-sub');
+  if (nodeSub) nodeSub.textContent = `${hostPort}/v1 & /mcp`;
+  const teleEp = document.getElementById('tele-endpoint');
+  if (teleEp) teleEp.textContent = hostPort;
+  const ideBadge = document.getElementById('ide-gateway-port-badge');
+  if (ideBadge) ideBadge.textContent = hostPort;
+  const baseText = document.getElementById('ide-base-url-text');
+  if (baseText) baseText.textContent = `http://${hostPort}/v1`;
+  const mcpText = document.getElementById('ide-mcp-url-text');
+  if (mcpText) mcpText.textContent = `http://${hostPort}/mcp`;
+  const mcpBlock = document.getElementById('mcp-json-block');
+  if (mcpBlock) {
+    mcpBlock.textContent = JSON.stringify({
+      mcpServers: {
+        'zero-copy-agent': {
+          url: `http://${hostPort}/mcp`,
+          transport: 'http',
+          headers: { Authorization: 'Bearer sk-zero-copy' },
+        },
+      },
+    }, null, 2);
+  }
+}
+
+function copyGatewayUrl(suffix) {
+  const p = Number(state.gatewayPort) || 8000;
+  copyPlainText(`http://127.0.0.1:${p}${suffix || ''}`);
+}
+
+function applyOllamaAutolaunchUI(enabled) {
+  if (typeof enabled === 'boolean') {
+    state.autoLaunchOllama = enabled;
+    const cb = document.getElementById('toggle-ollama-autolaunch');
+    if (cb) cb.checked = enabled;
+  }
+}
+
+async function toggleOllamaAutolaunch(enabled) {
+  const targetState = Boolean(enabled);
+  try {
+    const res = await fetch('/v1/ui/ollama-autolaunch', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: targetState }),
+    });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+    applyOllamaAutolaunchUI(Boolean(d.auto_launch_ollama));
+    showToast(`Автозапуск Ollama: ${d.auto_launch_ollama ? 'включён' : 'выключен'}`, 'success');
+  } catch (err) {
+    applyOllamaAutolaunchUI(!targetState);
+    showToast('Ошибка переключения автозапуска Ollama: ' + err.message, 'err');
+  }
+}
+
+async function fetchAccountsAndModels() {
+  try {
+    const res = await fetch('/v1/providers/keys');
     if (!res.ok) return;
     const data = await res.json();
-    const history = data.history || [];
+    state.accounts = data.accounts || [];
+    renderAccountsTable();
+    updateChannelsSummary();
+    syncConnectedModels();
+  } catch (e) {}
+}
 
-    if (history.length > 0 && state.traces.length <= 1) {
-      // Map recent history into displayable traces
-      const historyTraces = history.slice(0, 5).map((h, i) => ({
-        id: h.id || `hist-${i}`,
-        prompt: `Запрос [${h.id}]: маршрутизация через ${h.model_requested}`,
-        attribution: { architect: h.model_routed, executor: h.model_routed },
-        finalStatus: 'PASS',
-        stages: [
-          {
-            key: 'exec',
-            title: `Маршрутизация · ${h.model_routed}`,
-            model: h.model_routed,
-            status: 'PASS',
-            ttft: h.ttft_ms ? `${h.ttft_ms}ms` : '—',
-            duration: h.duration_seconds != null ? `${Number(h.duration_seconds).toFixed(2)}s` : '—',
-            irSaved: h.tokens_saved_pct != null ? `-${h.tokens_saved_pct}%` : '—',
-            dlpCount: 0,
-            expanded: false,
-            payloadType: 'text',
-            payload: `[COMPLETION RECORD]\nRequest ID: ${h.id}\nTokens: ${h.total_tokens || 0}\nDuration: ${(h.duration_seconds || 0).toFixed(2)}s\nCost saved: $${(h.cost_saved_usd || 0).toFixed(4)}`
-          }
-        ]
-      }));
+function renderPoolTotalsBar() {
+  const bar = document.getElementById('pool-totals-bar');
+  if (!bar) return;
+  const totals = state.quotas?.pool_totals || {};
+  const entries = Object.entries(totals).filter(([, t]) => (Number(t?.rpd_limit) || 0) > 0 || (Number(t?.rpm_limit) || 0) > 0);
+  if (!entries.length) {
+    bar.classList.add('hidden');
+    bar.innerHTML = '';
+    return;
+  }
+  const pillsHtml = entries.map(([model, t]) => {
+    const rpdRem = t?.rpd_remaining ?? 0;
+    const rpdLim = t?.rpd_limit ?? 0;
+    const rpmRem = t?.rpm_remaining ?? 0;
+    const rpmLim = t?.rpm_limit ?? 0;
+    return `<span class="pool-total-pill"><strong>${escapeHtml(model)}</strong>: RPD ${escapeHtml(rpdRem)}/${escapeHtml(rpdLim)} · RPM ${escapeHtml(rpmRem)}/${escapeHtml(rpmLim)}</span>`;
+  }).join('');
+  bar.innerHTML = `<span style="font-weight:600;color:var(--text-secondary);">Остаток по пулу:</span>${pillsHtml}`;
+  bar.classList.remove('hidden');
+}
 
-      // Prepend or merge
-      state.traces = [...state.traces, ...historyTraces];
-      renderTraces();
+function renderAccountsTable() {
+  renderPoolTotalsBar();
+  const tbody = document.getElementById('accounts-tbody');
+  if (!tbody) return;
+  const showInactive = document.getElementById('toggle-show-inactive')?.checked ?? false;
+  const rows = state.accounts.filter(a => showInactive || a.status !== 'disabled');
+
+  if (!rows.length) {
+    tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px;">Нет подключённых провайдеров. Нажмите «+ Подключить ключ».</td></tr>';
+    return;
+  }
+
+  tbody.innerHTML = rows.map(acc => {
+    const isWeb = acc.kind === 'web_session' || acc.auth_type === 'browser_session';
+    const qInfo = state.quotas?.by_account?.[acc.id] || null;
+    const zqSet = new Set((qInfo?.zero_quota_models || []).map(x => String(x).toLowerCase()));
+    const modelsList = (acc.models || []).filter(m => isChatOrCodeModel(m) && !zqSet.has(String(m).toLowerCase()));
+    const modelsHtml = modelsList.length
+      ? modelsList.slice(0, 6).map(m => `<span class="model-chip">${escapeHtml(m)}</span>`).join('') + (modelsList.length > 6 ? `<span class="model-chip">+${modelsList.length - 6}</span>` : '')
+      : '<span style="color:var(--text-muted);">—</span>';
+    const proxyInfo = acc.proxy && acc.proxy !== 'auto' ? acc.proxy : 'auto';
+    const rpmLim = acc.rpm_limit !== undefined ? acc.rpm_limit : null;
+    const rpmUsed = qInfo?.rpm ?? acc.rpm_used ?? 0;
+    const rpdUsed = qInfo?.rpd ?? 0;
+    const rpdLim = qInfo?.rpd_limit ?? null;
+    const rpdRem = qInfo?.rpd_remaining ?? null;
+    let quotaText = proxyInfo;
+    if (rpdLim != null && rpdRem != null) {
+      const rpmPart = rpmLim ? `${rpmUsed}/${rpmLim} RPM` : `${rpmUsed} RPM`;
+      quotaText = `RPD ${rpdRem}/${rpdLim} · ${rpmPart}`;
+    } else if (rpmLim) {
+      quotaText = `${rpmUsed}/${rpmLim} RPM`;
+    } else if (rpmUsed > 0 || rpdUsed > 0) {
+      quotaText = `${rpmUsed} RPM / ${rpdUsed} RPD`;
+    }
+    const pingVal = acc.latency_ms != null ? `${acc.latency_ms} ms` : '—';
+    const isStopped = acc.status === 'disabled' || acc.status === 'inactive';
+
+    let statusBadgeHtml = '';
+    if (isStopped) {
+      statusBadgeHtml = `<span class="mini-badge rose">${escapeHtml(acc.status)}</span>`;
+    } else if (qInfo && qInfo.status === 'rpm_cooldown') {
+      const rem = Math.max(1, Number(qInfo.cooldown_remaining_s || 0));
+      const untilTs = qInfo.reset_at ? Number(qInfo.reset_at) : (Date.now() / 1000 + rem);
+      statusBadgeHtml = `<span class="mini-badge amber quota-countdown" data-until="${escapeHtml(untilTs)}">429 RPM · ${escapeHtml(rem)}s</span>`;
+    } else if (qInfo && qInfo.status === 'rpd_exhausted') {
+      const hhmm = qInfo.reset_at
+        ? new Date(Number(qInfo.reset_at) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+        : '00:00 PT';
+      statusBadgeHtml = `<span class="mini-badge rose">RPD 429 · до ${escapeHtml(hhmm)}</span>`;
+    } else {
+      const usageSuffix = (rpmUsed > 0 || rpdUsed > 0) ? ` · ${rpmUsed}/${rpdUsed}` : '';
+      statusBadgeHtml = `<span class="mini-badge emerald">OK${escapeHtml(usageSuffix)}</span>`;
+    }
+
+    return `
+      <tr>
+        <td>
+          <div style="font-weight:600;font-family:var(--font-mono);">${escapeHtml(acc.alias || acc.id)}</div>
+          <div style="font-size:10.5px;color:var(--text-muted);font-family:var(--font-mono);">${escapeHtml(acc.id)}</div>
+        </td>
+        <td>
+          <span class="mini-badge ${isWeb ? 'indigo' : 'blue'}">${escapeHtml(acc.provider)}</span>
+          <div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(acc.protocol || acc.channel || '')}</div>
+        </td>
+        <td><div class="model-chip-list">${modelsHtml}</div></td>
+        <td><span class="model-chip">${escapeHtml(quotaText)}</span></td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(pingVal)}</td>
+        <td>${statusBadgeHtml}</td>
+        <td style="text-align:right;white-space:nowrap;">
+          ${isWeb ? `<button type="button" onclick="startWebAuth('${escapeHtml(acc.provider)}','${escapeHtml(acc.id)}')" class="btn btn-ghost btn-sm">Вход</button>` : ''}
+          <button type="button" onclick="pingAccount('${escapeHtml(acc.id)}')" class="btn btn-ghost btn-sm">Пинг</button>
+          <button type="button" onclick="toggleAccountStatus('${escapeHtml(acc.id)}')" class="btn ${isStopped ? 'btn-enable-accent' : 'btn-ghost'} btn-sm">${isStopped ? 'Включить' : 'Пауза'}</button>
+          <button type="button" onclick="deleteAccount('${escapeHtml(acc.id)}')" class="btn btn-danger-outline btn-sm">Удалить</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+  renderZeroQuotaFooter();
+}
+
+function renderZeroQuotaFooter() {
+  const footer = document.getElementById('zero-quota-footer');
+  const summary = document.getElementById('zero-quota-summary');
+  if (!footer || !summary) return;
+  const hiddenList = state.quotas?.hidden_zero_quota_models || [];
+  if (!hiddenList.length) {
+    footer.classList.add('hidden');
+    return;
+  }
+  summary.textContent = `Скрыто (0/0 Free Tier): ${hiddenList.length}`;
+  summary.title = `Скрытые модели: ${hiddenList.join(', ')}`;
+  footer.classList.remove('hidden');
+}
+
+async function resetZeroQuotas() {
+  try {
+    const res = await fetch('/v1/ui/quotas/reset-zero', { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok) throw new Error(d.detail || `HTTP ${res.status}`);
+    if (d.quotas) state.quotas = d.quotas;
+    renderAccountsTable();
+    await syncConnectedModels(true);
+    showToast(`Сброшено скрытых моделей: ${d.reset_count || 0}`, 'success');
+  } catch (e) {
+    showToast('Ошибка сброса квот: ' + e.message, 'err');
+  }
+}
+
+function renderBridgeUsage() {
+  const bu = state.bridgeUsage || {};
+  const badgeEl = document.getElementById('bridge-usage-badge');
+  const winEl = document.getElementById('bridge-usage-windows');
+  const updEl = document.getElementById('bridge-usage-updated');
+
+  const wins = Array.isArray(bu.windows) ? bu.windows : [];
+  if (!wins.length) {
+    if (badgeEl) badgeEl.classList.add('hidden');
+    if (winEl) {
+      winEl.innerHTML = bu.status === 'auth_required'
+        ? '<span class="mini-badge rose">Требуется вход в Gemini</span>'
+        : (bu.status === 'parse_error'
+          ? '<span class="mini-badge amber">Ошибка разбора /usage</span>'
+          : 'Нет данных');
+    }
+    if (updEl) updEl.textContent = '';
+    return;
+  }
+
+  const summaryText = wins.map(w => `${w.name}: ${w.percent}%`).join(' · ');
+  if (badgeEl) {
+    badgeEl.textContent = summaryText;
+    badgeEl.className = `mini-badge ${bu.rate_limited ? 'rose' : 'emerald'}`;
+    badgeEl.classList.remove('hidden');
+  }
+  if (winEl) {
+    winEl.innerHTML = wins.map(w => {
+      const cls = w.percent >= 99 ? 'rose' : w.percent >= 80 ? 'amber' : 'emerald';
+      const tip = w.reset_text ? ` title="${escapeHtml(w.reset_text)}"` : '';
+      return `<span class="mini-badge ${cls}"${tip}>${escapeHtml(w.name)}: ${escapeHtml(w.percent)}%</span>`;
+    }).join(' ');
+  }
+  if (updEl) {
+    updEl.textContent = bu.updated_at
+      ? `обновлено ${new Date(Number(bu.updated_at) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
+      : '';
+  }
+}
+
+async function refreshBridgeUsage() {
+  const btn = document.getElementById('btn-refresh-bridge-usage');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await fetch('/v1/bridge/usage/refresh', { method: 'POST' });
+    const d = await res.json();
+    if (Array.isArray(d.accounts)) {
+      state.accounts = d.accounts;
+      renderAccountsTable();
+      updateChannelsSummary();
+    }
+    if (!res.ok) {
+      showToast(d.detail || d.code || `Ошибка HTTP ${res.status}`, 'warn');
+      return;
+    }
+    showToast('Запрос fetch_gemini_usage отправлен в Browser Bridge', 'info');
+    setTimeout(fetchSystemStatus, 2500);
+    fetchAccountsAndModels();
+  } catch (e) {
+    showToast('Ошибка связи с сервером: ' + e.message, 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function tickQuotaCountdowns() {
+  const nowS = Date.now() / 1000;
+  document.querySelectorAll('.quota-countdown').forEach(el => {
+    const until = Number(el.dataset.until || 0);
+    if (!until) return;
+    const rem = Math.max(0, Math.ceil(until - nowS));
+    el.textContent = rem > 0 ? `429 RPM · ${rem}s` : 'OK';
+    if (rem === 0) {
+      el.classList.remove('amber');
+      el.classList.add('emerald');
+    }
+  });
+}
+
+async function pingAccount(id) {
+  try {
+    showModelsLog(`Проверка ${id}...`);
+    const res = await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}/ping`, { method: 'POST' });
+    const data = await res.json();
+    showModelsLog(`[PING] ${id}: ${data.message || data.status || 'OK'}`);
+    showToast(data.message || `Пинг ${id} выполнен`, res.ok ? 'success' : 'warn');
+    fetchAccountsAndModels();
+  } catch (e) {
+    showToast('Ошибка пинга: ' + e.message, 'err');
+  }
+}
+
+async function toggleAccountStatus(id) {
+  try {
+    await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}/toggle`, { method: 'POST' });
+    fetchAccountsAndModels();
+  } catch (e) {}
+}
+
+async function deleteAccount(id) {
+  try {
+    const res = await fetch(`/v1/providers/accounts/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (res.ok) {
+      showToast(`Аккаунт ${id} удалён`, 'info');
+      fetchAccountsAndModels();
     }
   } catch (e) {}
 }
 
-// ------------------------------------------------------------------------
-// 9. Utilities (Clipboard & HTML Escaping)
-// ------------------------------------------------------------------------
-function escapeHtml(str) {
-  return String(str)
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#39;');
-}
-
-function copyPlainText(text, btnId) {
-  const ta = document.createElement('textarea');
-  ta.value = text;
-  ta.style.position = 'fixed';
-  ta.style.opacity = '0';
-  document.body.appendChild(ta);
-  ta.select();
+async function startWebAuth(provider, accountId) {
   try {
-    document.execCommand('copy');
-    if (btnId) {
-      const btn = document.getElementById(btnId);
-      if (btn) {
-        btn.innerHTML = '<i data-lucide="check" class="w-3.5 h-3.5 text-emerald"></i>';
-        if (window.lucide) lucide.createIcons({ nodes: [btn] });
-        setTimeout(() => {
-          btn.innerHTML = '<i data-lucide="copy" class="w-3.5 h-3.5"></i>';
-          if (window.lucide) lucide.createIcons({ nodes: [btn] });
-        }, 1200);
-      }
+    const params = new URLSearchParams();
+    if (accountId) params.set('account_id', accountId);
+    params.set('launcher', 'true');
+    const qs = params.toString() ? `?${params.toString()}` : '';
+    const res = await fetch(`/v1/providers/web-auth/${encodeURIComponent(provider)}${qs}`, { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok) {
+      throw new Error(d.detail || d.message || `HTTP ${res.status}`);
     }
-    showBanner(`Скопировано в буфер: ${text}`, 'copy', 'text-cobalt');
-  } finally {
-    document.body.removeChild(ta);
+    if (Array.isArray(d.accounts)) {
+      state.accounts = d.accounts;
+      renderAccountsTable();
+      updateChannelsSummary();
+    }
+    const sessionLabel = d.alias || `${String(provider || '').toUpperCase()} Web Session`;
+    showToast(
+      `Окно входа открыто. После авторизации в браузере закройте его и нажмите "Пинг" напротив ${sessionLabel}`,
+      'info'
+    );
+    fetchAccountsAndModels();
+    if (_webAuthPollTimer) clearInterval(_webAuthPollTimer);
+    let ticks = 0;
+    _webAuthPollTimer = setInterval(async () => {
+      ticks += 1;
+      await fetchAccountsAndModels();
+      if (ticks > 20) clearInterval(_webAuthPollTimer);
+    }, 3000);
+  } catch (e) {
+    showToast('Ошибка веб-авторизации: ' + e.message, 'err');
   }
 }
 
-function copyTextById(elId) {
-  const el = document.getElementById(elId);
-  if (el) copyPlainText(el.value);
+function promptAddWebAccount() {
+  const prov = prompt('Провайдер (gemini, chatgpt, claude, deepseek, qwen, grok):', 'gemini');
+  if (!prov) return;
+  const accId = prompt('ID нового веб-аккаунта:', `${prov.trim().toLowerCase()}-work`);
+  if (!accId) return;
+  startWebAuth(prov.trim().toLowerCase(), accId.trim());
+}
+
+async function runModelDiscovery() {
+  showModelsLog('Запуск Model Discovery...');
+  try {
+    const res = await fetch('/v1/ui/discovery', { method: 'POST' });
+    const d = await res.json();
+    showModelsLog(`Discovery завершён: найдено ${d.models?.length || 0} моделей`);
+    syncConnectedModels(true);
+    fetchAccountsAndModels();
+  } catch (e) {
+    showModelsLog('Ошибка Discovery: ' + e.message);
+  }
+}
+
+async function runConfigHealer() {
+  showModelsLog('Запуск Config Healer...');
+  try {
+    const res = await fetch('/v1/ui/healer/run', { method: 'POST' });
+    const d = await res.json();
+    showModelsLog(`Config Healer: ${d.fixes?.length || 0} исправлений`);
+    fetchAccountsAndModels();
+  } catch (e) {
+    showModelsLog('Ошибка Healer: ' + e.message);
+  }
+}
+
+function showModelsLog(msg) {
+  const box = document.getElementById('models-action-log');
+  const txt = document.getElementById('models-action-text');
+  if (box && txt) {
+    txt.textContent = msg;
+    box.classList.remove('hidden');
+  }
+}
+
+// Add-Key Modal
+const PRESETS_META = {
+  deepseek: { url: 'https://api.deepseek.com/v1', proto: 'openai_compatible', placeholder: 'deepseek-chat, deepseek-reasoner' },
+  qwen: { url: 'https://dashscope.aliyuncs.com/compatible-mode/v1', proto: 'openai_compatible', placeholder: 'qwen-max, qwen-coder-plus' },
+  grok: { url: 'https://api.x.ai/v1', proto: 'openai_compatible', placeholder: 'grok-3, grok-3-mini' },
+  openrouter: { url: 'https://openrouter.ai/api/v1', proto: 'openai_compatible', placeholder: 'anthropic/claude-3.7-sonnet' },
+  groq: { url: 'https://api.groq.com/openai/v1', proto: 'openai_compatible', placeholder: 'llama-3.3-70b-versatile' },
+  gemini: { url: 'https://generativelanguage.googleapis.com/v1beta', proto: 'gemini', placeholder: 'gemini-2.5-pro, gemini-2.5-flash' },
+  openai: { url: 'https://api.openai.com/v1', proto: 'openai_compatible', placeholder: 'gpt-4o, o3-mini' },
+  anthropic: { url: 'https://api.anthropic.com/v1', proto: 'anthropic', placeholder: 'claude-3-7-sonnet-20250219' },
+  custom: { url: '', proto: 'openai_compatible', placeholder: 'model-id-1, model-id-2' },
+  ollama: { url: 'http://127.0.0.1:11434', proto: 'openai_compatible', placeholder: 'qwen2.5-coder:14b' },
+};
+
+function openAddKeyModal() {
+  const m = document.getElementById('modal-add-key');
+  if (m) m.classList.remove('hidden');
+  onProviderPresetChange();
+}
+
+function closeAddKeyModal() {
+  const m = document.getElementById('modal-add-key');
+  if (m) m.classList.add('hidden');
+}
+
+function onProxyModeChange() {
+  const mode = document.getElementById('add-key-proxy-mode')?.value;
+  const wrap = document.getElementById('add-key-proxy-url-wrap');
+  if (wrap) wrap.classList.toggle('hidden', mode !== 'custom');
+}
+
+function onProviderProtocolChange() {
+  const proto = document.getElementById('add-key-protocol')?.value;
+  const isCookies = proto === 'gemini_web_cookies';
+  document.getElementById('add-key-base-url-wrap')?.classList.toggle('hidden', isCookies);
+  document.getElementById('add-key-secret-wrap')?.classList.toggle('hidden', isCookies);
+  document.getElementById('add-key-cookies-fields')?.classList.toggle('hidden', !isCookies);
+
+  const baseEl = document.getElementById('add-key-base-url');
+  const nameEl = document.getElementById('add-key-name');
+  const modelsEl = document.getElementById('add-key-models');
+  const proxyEl = document.getElementById('add-key-proxy-mode');
+  if (isCookies) {
+    if (nameEl && (!nameEl.value || Object.keys(PRESETS_META).includes(nameEl.value))) {
+      nameEl.value = 'gemini-web-1';
+    }
+    if (modelsEl && !modelsEl.value.trim()) {
+      modelsEl.value = 'gemini-web';
+    }
+    if (proxyEl) {
+      proxyEl.value = 'direct';
+      onProxyModeChange();
+    }
+  } else if (proto === 'gemini' && baseEl && !baseEl.value) {
+    baseEl.value = PRESETS_META.gemini.url;
+  } else if (proto === 'anthropic' && baseEl && !baseEl.value) {
+    baseEl.value = PRESETS_META.anthropic.url;
+  }
+}
+
+function onProviderPresetChange() {
+  const prov = document.getElementById('add-key-provider')?.value || 'deepseek';
+  const meta = PRESETS_META[prov] || PRESETS_META.custom;
+  const baseEl = document.getElementById('add-key-base-url');
+  const protoEl = document.getElementById('add-key-protocol');
+  const modelsEl = document.getElementById('add-key-models');
+  const nameEl = document.getElementById('add-key-name');
+  if (baseEl) baseEl.value = meta.url;
+  if (protoEl) protoEl.value = meta.proto;
+  if (modelsEl) modelsEl.placeholder = meta.placeholder;
+  if (nameEl && !nameEl.value) nameEl.value = prov === 'custom' ? 'custom-1' : prov;
+  onProviderProtocolChange();
+}
+
+function getSelectedProxyValue() {
+  const mode = document.getElementById('add-key-proxy-mode')?.value || 'auto';
+  if (mode === 'custom') return document.getElementById('add-key-proxy-url')?.value.trim() || 'auto';
+  return mode;
+}
+
+async function probeAndLoadProviderModels() {
+  const statusEl = document.getElementById('add-key-probe-status');
+  const btn = document.getElementById('btn-probe-provider');
+  const provider = document.getElementById('add-key-name')?.value.trim() || document.getElementById('add-key-provider')?.value || 'custom';
+  const protocol = document.getElementById('add-key-protocol')?.value || 'openai_compatible';
+  const baseUrl = document.getElementById('add-key-base-url')?.value.trim() || '';
+  const apiKey = document.getElementById('add-key-secret')?.value.trim() || '';
+  const proxy = getSelectedProxyValue();
+
+  if (btn) btn.disabled = true;
+  if (statusEl) {
+    statusEl.textContent = 'Проверка подключения и загрузка моделей...';
+    statusEl.classList.remove('hidden');
+  }
+  try {
+    const res = await fetch('/v1/providers/probe', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ provider, protocol, base_url: baseUrl, api_key: apiKey, proxy }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.status === 'error') {
+      throw new Error(d.detail || d.message || `HTTP ${res.status}`);
+    }
+    const cleanModels = (d.models || []).filter(isChatOrCodeModel);
+    const modelsInput = document.getElementById('add-key-models');
+    if (modelsInput && cleanModels.length) {
+      modelsInput.value = cleanModels.join(', ');
+    }
+    const chips = document.getElementById('add-key-models-chips');
+    if (chips) {
+      chips.innerHTML = cleanModels.slice(0, 12).map(m => `<span class="model-chip featured">${escapeHtml(m)}</span>`).join('');
+    }
+    if (statusEl) {
+      statusEl.textContent = `200 OK · Найдено ${cleanModels.length} моделей`;
+      statusEl.style.color = 'var(--accent-emerald-dark)';
+    }
+  } catch (err) {
+    if (statusEl) {
+      statusEl.textContent = `Ошибка: ${err.message}`;
+      statusEl.style.color = 'var(--accent-rose)';
+    }
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function submitAddKeyForm(e) {
+  e.preventDefault();
+  const preset = document.getElementById('add-key-provider')?.value || 'custom';
+  const protocol = document.getElementById('add-key-protocol')?.value || 'openai_compatible';
+  const isCookies = protocol === 'gemini_web_cookies';
+  const provider = isCookies ? 'gemini-web' : (document.getElementById('add-key-name')?.value.trim() || preset);
+  const accName = document.getElementById('add-key-name')?.value.trim() || (isCookies ? 'gemini-web-1' : provider);
+  const baseUrl = isCookies ? '' : (document.getElementById('add-key-base-url')?.value.trim() || '');
+  const apiKey = isCookies ? '' : (document.getElementById('add-key-secret')?.value.trim() || '');
+  const psid = isCookies ? (document.getElementById('add-key-psid')?.value.trim() || '') : null;
+  const psidts = isCookies ? (document.getElementById('add-key-psidts')?.value.trim() || null) : null;
+  const alias = document.getElementById('add-key-alias')?.value.trim() || accName;
+  const proxy = getSelectedProxyValue();
+  const rawModels = document.getElementById('add-key-models')?.value || '';
+  const models = rawModels.split(/[,\n]+/).map(s => s.trim()).filter(isChatOrCodeModel);
+
+  try {
+    const res = await fetch('/v1/providers/keys', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        provider,
+        name: accName,
+        protocol,
+        base_url: baseUrl,
+        api_key: apiKey,
+        secure_1psid: psid,
+        secure_1psidts: psidts,
+        alias,
+        proxy,
+        models,
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.status === 'error') {
+      throw new Error(d.detail || d.message || `HTTP ${res.status}`);
+    }
+    showToast(`Провайдер ${alias} сохранён`, 'success');
+    closeAddKeyModal();
+    await fetchAccountsAndModels();
+    await syncConnectedModels(true);
+  } catch (err) {
+    showToast('Ошибка сохранения: ' + err.message, 'err');
+  }
 }
 
 // ------------------------------------------------------------------------
-// 9. Hardware, Orchestration & System Management Handlers
+// 11. Orchestration Roles & Modal (/v1/orchestration/config)
 // ------------------------------------------------------------------------
-function renderHardwareManual(hw) {
-  const el = document.getElementById('manual-hardware-summary');
-  if (!el || !hw) return;
-  el.innerHTML = `
-    <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
-      <div><strong>Видеокарта (GPU):</strong> ${escapeHtml(hw.gpu_name)} (${hw.vram_gb} ГБ VRAM)</div>
-      <div><strong>Процессор (CPU):</strong> ${escapeHtml(hw.cpu_name)} (${hw.cpu_cores} потоков)</div>
-      <div><strong>Оперативная память (RAM):</strong> ${hw.total_ram_gb} ГБ</div>
-      <div><strong>Локальный рантайм:</strong> ${hw.ollama_online ? '<span class="text-emerald font-semibold">Ollama активна [OK]</span>' : '<span class="text-amber">Ollama офлайн [OFFLINE]</span>'}</div>
-    </div>
-    <div class="mt-2.5 pt-2 border-t border-hairline text-cobalt font-semibold">
-      Рекомендованный класс моделей: ${escapeHtml(hw.recommended_tier)}
-    </div>
-  `;
+async function loadOrchestrationConfig() {
+  try {
+    const res = await fetch('/v1/orchestration/config');
+    if (!res.ok) return;
+    const data = await res.json();
+    const cfg = data.config || {};
+    _orchestrationFullConfig = cfg;
+    _orchestrationRoleFallbacks = {
+      planner: Array.isArray(cfg.planner?.fallback_order) ? [...cfg.planner.fallback_order] : [],
+      coder: Array.isArray(cfg.coder?.fallback_order) ? [...cfg.coder.fallback_order] : [],
+      reviewer: Array.isArray(cfg.reviewer?.fallback_order) ? [...cfg.reviewer.fallback_order] : [],
+    };
+    syncOrchestrationModelSelects();
+
+    const archVal = cfg.planner?.primary || cfg.architect_model || '';
+    const coderVal = cfg.coder?.primary || cfg.coder_model || '';
+    const revVal = cfg.reviewer?.primary || cfg.auditor_model || '';
+    const gateVal = cfg.hard_gate_cmd || 'python -m py_compile';
+
+    if (state.dagStages[0] && archVal) state.dagStages[0].model = archVal;
+    if (state.dagStages[1] && coderVal) state.dagStages[1].model = coderVal;
+    if (state.dagStages[3] && revVal) state.dagStages[3].model = revVal;
+
+    const pairs = [
+      ['orch-architect-model', archVal],
+      ['orch-coder-model', coderVal],
+      ['orch-reviewer-model', revVal],
+      ['right-role-architect', archVal],
+      ['right-role-executor', coderVal],
+      ['right-role-reviewer', revVal],
+    ];
+    pairs.forEach(([id, val]) => {
+      const el = document.getElementById(id);
+      if (el && val) el.value = val;
+    });
+
+    const rGate = document.getElementById('right-role-gate');
+    if (rGate) rGate.value = gateVal;
+    const mGate = document.getElementById('orch-gate-cmd');
+    if (mGate) mGate.value = gateVal;
+    const fbEl = document.getElementById('orch-fallback-order');
+    if (fbEl && cfg.fallback_order) {
+      fbEl.value = Array.isArray(cfg.fallback_order) ? cfg.fallback_order.join(', ') : cfg.fallback_order;
+    }
+    const rwEl = document.getElementById('orch-max-rework');
+    if (rwEl && cfg.max_rework !== undefined) rwEl.value = cfg.max_rework;
+    const modeEl = document.getElementById('orch-mode');
+    if (modeEl && cfg.mode) modeEl.value = cfg.mode;
+  } catch (e) {}
 }
 
-function insertSampleDlp() {
-  const input = document.getElementById('dlp-input');
-  if (!input) return;
-  input.value = `# Конфигурация шлюза внутренней инфраструктуры
-API_SECRET = "sk-live-94a8f2c19e04b77a88d21f0e"
-HOMELAB_NODE = "http://192.168.1.100:11434"
-DB_ENDPOINT = "postgres://admin@db.internal:5432/core"
-BACKUP_IP = "10.0.4.22"`;
-  runDlpBench();
+async function onRightRoleChange(role) {
+  const arch = document.getElementById('right-role-architect')?.value;
+  const coder = document.getElementById('right-role-executor')?.value;
+  const reviewer = document.getElementById('right-role-reviewer')?.value;
+  try {
+    await fetch('/v1/orchestration/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        architect_model: arch,
+        coder_model: coder,
+        auditor_model: reviewer,
+        planner: arch ? { primary: arch, fallback_order: _orchestrationRoleFallbacks.planner } : undefined,
+        coder: coder ? { primary: coder, fallback_order: _orchestrationRoleFallbacks.coder } : undefined,
+        reviewer: reviewer ? { primary: reviewer, fallback_order: _orchestrationRoleFallbacks.reviewer } : undefined,
+      }),
+    });
+    showToast(`Роль «${role}» обновлена`, 'success');
+  } catch (e) {}
+}
+
+async function onRightGateChange() {
+  const gate = document.getElementById('right-role-gate')?.value.trim() || 'python -m py_compile';
+  try {
+    await fetch('/v1/orchestration/config', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ hard_gate_cmd: gate }),
+    });
+    showToast('Команда Local Hard Gate сохранена', 'success');
+  } catch (e) {}
 }
 
 function openOrchestrationModal() {
@@ -1721,38 +2233,6 @@ function closeOrchestrationModal() {
   if (m) m.classList.add('hidden');
 }
 
-async function loadOrchestrationConfig() {
-  try {
-    const res = await fetch('/v1/orchestration/config');
-    if (!res.ok) return;
-    const data = await res.json();
-    const cfg = data.config || {};
-    const archEl = document.getElementById('orch-architect-model');
-    const coderEl = document.getElementById('orch-coder-model');
-    const reviewerEl = document.getElementById('orch-reviewer-model');
-    const fallbackEl = document.getElementById('orch-fallback-order');
-    const gateEl = document.getElementById('orch-gate-cmd');
-    const rwEl = document.getElementById('orch-max-rework');
-    const modeEl = document.getElementById('orch-mode');
-
-    if (archEl && (cfg.architect_model || cfg.planner?.primary)) {
-      archEl.value = cfg.planner?.primary || cfg.architect_model;
-    }
-    if (coderEl && (cfg.coder_model || cfg.coder?.primary)) {
-      coderEl.value = cfg.coder?.primary || cfg.coder_model;
-    }
-    if (reviewerEl && (cfg.auditor_model || cfg.reviewer?.primary)) {
-      reviewerEl.value = cfg.reviewer?.primary || cfg.auditor_model;
-    }
-    if (fallbackEl && cfg.fallback_order) {
-      fallbackEl.value = Array.isArray(cfg.fallback_order) ? cfg.fallback_order.join(', ') : cfg.fallback_order;
-    }
-    if (gateEl && cfg.hard_gate_cmd) gateEl.value = cfg.hard_gate_cmd;
-    if (rwEl && cfg.max_rework !== undefined) rwEl.value = cfg.max_rework;
-    if (modeEl && cfg.mode) modeEl.value = cfg.mode;
-  } catch (e) {}
-}
-
 async function saveOrchestrationForm(e) {
   if (e) e.preventDefault();
   const arch = document.getElementById('orch-architect-model')?.value;
@@ -1762,8 +2242,8 @@ async function saveOrchestrationForm(e) {
   const gate = document.getElementById('orch-gate-cmd')?.value;
   const rw = document.getElementById('orch-max-rework')?.value;
   const mode = document.getElementById('orch-mode')?.value;
-
   const fallbackList = fallbackRaw ? fallbackRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
+  const nextMode = mode || state.mode || 'auto';
 
   try {
     const res = await fetch('/v1/orchestration/config', {
@@ -1773,39 +2253,303 @@ async function saveOrchestrationForm(e) {
         architect_model: arch,
         coder_model: coder,
         auditor_model: reviewer,
-        planner: arch ? { primary: arch, fallback: [] } : undefined,
-        coder: coder ? { primary: coder, fallback: [] } : undefined,
-        reviewer: reviewer ? { primary: reviewer, fallback: [] } : undefined,
+        planner: arch ? { primary: arch, fallback_order: _orchestrationRoleFallbacks.planner } : undefined,
+        coder: coder ? { primary: coder, fallback_order: _orchestrationRoleFallbacks.coder } : undefined,
+        reviewer: reviewer ? { primary: reviewer, fallback_order: _orchestrationRoleFallbacks.reviewer } : undefined,
         fallback_order: fallbackList,
         hard_gate_cmd: gate,
         max_rework: rw ? parseInt(rw, 10) : 2,
-        mode: mode || 'auto'
-      })
+        mode: nextMode,
+      }),
     });
     const d = await res.json();
-    if (state.dagStages[0] && arch) state.dagStages[0].model = arch;
-    if (state.dagStages[1] && coder) state.dagStages[1].model = coder;
-    if (rw) {
+    if (!res.ok || d.status === 'error') throw new Error(d.detail || d.message || `HTTP ${res.status}`);
+    state.mode = nextMode;
+    applyModeButtonsUI(nextMode);
+    if (rw !== undefined && rw !== '') {
       state.maxRework = parseInt(rw, 10);
-      const reworkDisp = document.getElementById('rework-val');
-      if (reworkDisp) reworkDisp.textContent = state.maxRework;
+      const rwEl = document.getElementById('rework-val');
+      if (rwEl) rwEl.textContent = String(state.maxRework);
     }
-    renderDagInspector();
-    showBanner(d.message || 'Настройки оркестрации сохранены', 'check-circle-2', 'text-emerald');
+    await loadOrchestrationConfig();
+    showToast(d.message || 'Настройки оркестрации сохранены', 'success');
     closeOrchestrationModal();
   } catch (err) {
-    showBanner('Ошибка сохранения настроек: ' + err, 'alert-triangle', 'text-crimson');
+    showToast('Ошибка сохранения: ' + err.message, 'err');
   }
 }
 
+// ------------------------------------------------------------------------
+// 12. Solutions DB, DLP Sandbox, IDE Integrations, Updates & Uninstall
+// ------------------------------------------------------------------------
+async function fetchRealHistory() {
+  try {
+    const res = await fetch('/v1/ui/history?limit=15');
+    if (!res.ok) return;
+    const data = await res.json();
+    state.historyItems = data.history || [];
+    renderMiniCharts();
+    if (state.activeView === 'solutions') renderSolutionsTab();
+  } catch (e) {}
+}
+
+function renderSolutionsTab() {
+  const grid = document.getElementById('solutions-grid');
+  if (!grid) return;
+  const q = (document.getElementById('solutions-search')?.value || '').trim().toLowerCase();
+  const historyCards = (state.historyItems || []).map(item => ({
+    title: item.model_requested || item.model || 'Запрос',
+    tag: item.status || 'DONE',
+    desc: `Токенов: ${item.total_tokens || 0} · Сэкономлено: ${item.tokens_saved || 0} · ${item.timestamp || ''}`,
+  }));
+  const corePatterns = [
+    { title: 'resolve_http_proxy() для httpx', tag: 'Network', desc: 'Строки direct/auto/none преобразуются в None до открытия AsyncClient.' },
+    { title: 'Изоляция 429 по паре (key, model)', tag: 'QuotaMesh', desc: 'Лимит одной модели не отключает остальные модели на том же ключе.' },
+    { title: 'DLP-маскирование в RAM', tag: 'Security', desc: 'Секреты и локальные IP подменяются до отправки во внешние API и восстанавливаются в ответе.' },
+  ];
+  const combined = [...historyCards, ...corePatterns].filter(c =>
+    !q || c.title.toLowerCase().includes(q) || c.desc.toLowerCase().includes(q) || c.tag.toLowerCase().includes(q)
+  );
+  grid.innerHTML = combined.map(c => `
+    <div class="surface-card card-pad">
+      <div class="node-head">
+        <span class="node-title">${escapeHtml(c.title)}</span>
+        <span class="mini-badge indigo">${escapeHtml(c.tag)}</span>
+      </div>
+      <p class="page-desc" style="margin-top:6px;">${escapeHtml(c.desc)}</p>
+    </div>
+  `).join('') || '<div class="page-desc">Совпадений не найдено.</div>';
+}
+
+function insertSampleDlp() {
+  const el = document.getElementById('dlp-input');
+  if (!el) return;
+  el.value = 'OPENAI_KEY=sk-proj-test94819481948194819481\nDB_HOST=192.168.1.45:5432\nAUTH_TOKEN=ghp_1234567890abcdef1234567890abcdef1234';
+  runDlpBench();
+}
+
+async function runDlpBench() {
+  const input = document.getElementById('dlp-input')?.value || '';
+  const outEl = document.getElementById('dlp-output');
+  const rawEl = document.getElementById('dlp-output-raw');
+  const badge = document.getElementById('dlp-count-badge');
+  const tbody = document.getElementById('dlp-map-tbody');
+  if (!input.trim()) {
+    if (outEl) outEl.textContent = '';
+    if (rawEl) rawEl.value = '';
+    if (badge) badge.textContent = '0 скрыто';
+    if (tbody) tbody.innerHTML = '';
+    return;
+  }
+  try {
+    const res = await fetch('/v1/ui/dlp/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        text: input,
+        mask_keys: document.getElementById('dlp-pol-keys')?.checked ?? true,
+        mask_ips: document.getElementById('dlp-pol-ips')?.checked ?? true,
+        mask_hosts: document.getElementById('dlp-pol-hosts')?.checked ?? true,
+      }),
+    });
+    if (!res.ok) return;
+    const d = await res.json();
+    if (outEl) outEl.textContent = d.sanitized || '';
+    if (rawEl) rawEl.value = d.sanitized || '';
+    if (badge) badge.textContent = `${d.detected_count || 0} скрыто`;
+    if (tbody) {
+      tbody.innerHTML = (d.mappings || []).map(m => `
+        <tr>
+          <td>${escapeHtml(m.token || m.placeholder || '')}</td>
+          <td><span class="mini-badge indigo">${escapeHtml(m.category)}</span></td>
+          <td>${escapeHtml(m.original || m.original_preview || '')}</td>
+          <td style="text-align:right;"><span class="mini-badge emerald">Masked</span></td>
+        </tr>
+      `).join('');
+    }
+  } catch (e) {}
+}
+
+async function fetchDlpLogs() {
+  try {
+    await fetch('/v1/ui/dlp/logs');
+  } catch (e) {}
+}
+
+function switchIdeTab(tab) {
+  state.ideTab = tab;
+  document.querySelectorAll('.ide-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.ideTab === tab));
+  document.getElementById('ide-tab-ui')?.classList.toggle('hidden', tab !== 'ui');
+  document.getElementById('ide-tab-cli')?.classList.toggle('hidden', tab !== 'cli');
+}
+
+function renderCliTab() {
+  const el = document.getElementById('ide-tab-cli');
+  if (!el) return;
+  el.innerHTML = defaultCliCommands.map(c => `
+    <div style="padding:12px 16px;border-bottom:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:12px;">
+      <div>
+        <div style="font-family:var(--font-mono);font-size:12px;font-weight:600;">${escapeHtml(c.cmd)}</div>
+        <div style="font-size:11.5px;color:var(--text-secondary);">${escapeHtml(c.desc)}</div>
+      </div>
+      <button type="button" onclick="copyPlainText('${escapeHtml(c.cmd)}')" class="btn btn-ghost btn-sm">Копировать</button>
+    </div>
+  `).join('');
+}
+
+async function fetchIdeIntegrations() {
+  try {
+    const res = await fetch('/v1/integrations/scan');
+    if (res.ok) {
+      const d = await res.json();
+      state.ides = d.targets || [];
+      renderIdeTable();
+    }
+    const bRes = await fetch('/v1/ui/backups');
+    if (bRes.ok) {
+      const bd = await bRes.json();
+      state.backups = bd.backups || [];
+      renderBackupLog();
+    }
+  } catch (e) {}
+}
+
+function renderIdeTable() {
+  const tbody = document.getElementById('ide-tbody');
+  if (!tbody) return;
+  if (!state.ides.length) {
+    tbody.innerHTML = '<tr><td colspan="4" style="text-align:center;color:var(--text-muted);padding:16px;">IDE не обнаружены</td></tr>';
+    return;
+  }
+  tbody.innerHTML = state.ides.map(ide => {
+    const stCls = ide.connected ? 'emerald' : ide.detected ? 'amber' : '';
+    const stLabel = ide.connected ? 'Подключено' : ide.detected ? 'Обнаружено' : 'Не найдено';
+    return `
+      <tr>
+        <td><strong>${escapeHtml(ide.name || ide.id)}</strong></td>
+        <td><span class="mini-badge ${stCls}">${escapeHtml(stLabel)}</span></td>
+        <td style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);">${escapeHtml(ide.config_path || '—')}</td>
+        <td style="text-align:right;white-space:nowrap;">
+          <button type="button" onclick="connectIde('${escapeHtml(ide.id)}')" class="btn btn-primary btn-sm">Подключить</button>
+          <button type="button" onclick="pingIde('${escapeHtml(ide.id)}')" class="btn btn-ghost btn-sm">Тест</button>
+          <button type="button" onclick="rollbackIde('${escapeHtml(ide.id)}')" class="btn btn-ghost btn-sm">Откатить</button>
+        </td>
+      </tr>
+    `;
+  }).join('');
+}
+
+function renderBackupLog() {
+  const cnt = document.getElementById('backup-count');
+  const log = document.getElementById('backup-log');
+  if (cnt) cnt.textContent = `${state.backups.length} снимков`;
+  if (log) {
+    log.innerHTML = state.backups.length
+      ? state.backups.slice(0, 10).map(b => `<div>${escapeHtml(b.original_path || b.filename || b)}</div>`).join('')
+      : 'Резервных копий пока нет';
+  }
+}
+
+async function connectIde(id) {
+  try {
+    const res = await fetch(`/v1/integrations/apply/${encodeURIComponent(id)}`, { method: 'POST' });
+    const d = await res.json();
+    const firstResult = Array.isArray(d.results) ? d.results[0] : d;
+    const isOk = res.ok && (!firstResult || firstResult.success !== false);
+    showToast(d.message || `${id} подключён`, isOk ? 'success' : 'err');
+    fetchIdeIntegrations();
+  } catch (e) {}
+}
+
+async function rollbackIde(id) {
+  try {
+    const res = await fetch(`/v1/integrations/revert/${encodeURIComponent(id)}`, { method: 'POST' });
+    const d = await res.json();
+    showToast(d.message || `Конфиг ${id} восстановлен`, res.ok ? 'success' : 'err');
+    fetchIdeIntegrations();
+  } catch (e) {}
+}
+
+async function pingIde(id) {
+  try {
+    const res = await fetch(`/v1/integrations/test/${encodeURIComponent(id)}`);
+    const d = await res.json();
+    const ok = res.ok && d.connected === true;
+    showToast(d.message || `Проверка ${id}: ${ok ? 'OK' : (d.status || 'fail')}`, ok ? 'success' : 'warn');
+  } catch (e) {}
+}
+
+function renderHardwareManual(hw) {
+  const box = document.getElementById('manual-hardware-summary');
+  if (!box || !hw) return;
+  box.textContent = `GPU: ${hw.gpu_name || '—'} · VRAM: ${hw.vram_gb || 0} GB · RAM: ${hw.ram_gb || 0} GB · Рекомендация: ${hw.recommended_model || 'qwen2.5-coder:14b'}`;
+}
+
+async function checkUpdates(opts = {}) {
+  const line = document.getElementById('update-status-line');
+  try {
+    const res = await fetch('/v1/ui/updates/check');
+    if (!res.ok) return;
+    const data = await res.json();
+    latestUpdateData = data;
+    if (data.update_available) {
+      if (line) {
+        line.innerHTML = `Доступна v${escapeHtml(data.latest_version || '')}`;
+        line.classList.remove('hidden');
+      }
+      if (!opts.autoPrompt) openUpdateModal(data);
+    } else if (!opts.autoPrompt) {
+      showToast(`Установлена актуальная версия v${data.current_version || '1.2.0'}`, 'success');
+    }
+  } catch (e) {}
+}
+
+function openUpdateModal(data) {
+  const d = data || latestUpdateData;
+  if (!d) return;
+  const m = document.getElementById('modal-update');
+  if (!m) return;
+  document.getElementById('update-modal-curr-ver').textContent = `v${d.current_version || '1.2.0'}`;
+  document.getElementById('update-modal-new-ver').textContent = `v${d.latest_version || '1.2.0'}`;
+  document.getElementById('update-modal-notes-box').textContent = d.release_notes || 'Исправления и улучшения стабильности.';
+  const manualBtn = document.getElementById('btn-manual-download');
+  if (manualBtn && d.download_url) manualBtn.href = d.download_url;
+  m.classList.remove('hidden');
+}
+
+function closeUpdateModal() {
+  document.getElementById('modal-update')?.classList.add('hidden');
+}
+
+async function installUpdateNow() {
+  const cont = document.getElementById('update-progress-container');
+  if (cont) cont.classList.remove('hidden');
+  try {
+    await fetch('/v1/system/update/install', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ download_url: latestUpdateData?.download_url || '' }),
+    });
+    if (updatePollTimer) clearInterval(updatePollTimer);
+    updatePollTimer = setInterval(async () => {
+      const pRes = await fetch('/v1/system/update/progress');
+      if (!pRes.ok) return;
+      const p = await pRes.json();
+      const pct = Math.round(p.progress || 0);
+      document.getElementById('update-progress-pct').textContent = `${pct}%`;
+      document.getElementById('update-progress-bar').style.width = `${pct}%`;
+      document.getElementById('update-progress-label').textContent = p.status || 'Загрузка...';
+      if (pct >= 100 || p.done) clearInterval(updatePollTimer);
+    }, 800);
+  } catch (e) {}
+}
+
 function openUninstallModal() {
-  const m = document.getElementById('modal-uninstall');
-  if (m) m.classList.remove('hidden');
+  document.getElementById('modal-uninstall')?.classList.remove('hidden');
 }
 
 function closeUninstallModal() {
-  const m = document.getElementById('modal-uninstall');
-  if (m) m.classList.add('hidden');
+  document.getElementById('modal-uninstall')?.classList.add('hidden');
 }
 
 async function executeUninstall() {
@@ -1815,64 +2559,142 @@ async function executeUninstall() {
     btn.textContent = 'Удаление...';
   }
   const keepBackups = document.getElementById('uninstall-keep-backups')?.checked || false;
-
   try {
-    const res = await fetch('/v1/system/uninstall', {
+    await fetch('/v1/system/uninstall', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ confirm: true, keep_backups: keepBackups })
+      body: JSON.stringify({ confirm: true, keep_backups: keepBackups }),
     });
     closeUninstallModal();
-
-    // Show full-screen overlay before close
-    document.body.innerHTML = `
-      <div style="display:flex;flex-direction:column;align-items:center;justify-content:center;height:100vh;background:#0d1117;color:#fff;font-family:system-ui,-apple-system,sans-serif;text-align:center;padding:24px;">
-        <div style="width:48px;height:48px;border-radius:50%;background:#1f6feb;display:flex;align-items:center;justify-content:center;margin-bottom:16px;">
-          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 6L9 17l-5-5"/></svg>
-        </div>
-        <h2 style="font-size:20px;font-weight:600;margin-bottom:8px;">zero-copy-agent удален с компьютера</h2>
-        <p style="color:#8b949e;font-size:13px;max-width:440px;line-height:1.5;">Все конфигурации IDE возвращены к исходному состоянию, файлы моделей и кэша удалены.<br>Приложение завершает работу...</p>
-      </div>
-    `;
-
     setTimeout(() => {
       fetch('/v1/app/quit', { method: 'POST' }).catch(() => {});
       window.close();
-    }, 800);
+    }, 600);
   } catch (e) {
-    alert('Сбой при удалении: ' + e);
     if (btn) {
       btn.disabled = false;
-      btn.textContent = 'Удалить всё и закрыть программу';
+      btn.textContent = 'Удалить всё и закрыть';
     }
   }
 }
 
 // ------------------------------------------------------------------------
-// 10. Bootstrap on Load
+// 13. Bootstrap on Load
 // ------------------------------------------------------------------------
+function updateAdminSection(data) {
+  const dirEl = document.getElementById('admin-data-dir');
+  if (dirEl) dirEl.textContent = data.data_dir || '~/.zero-copy-agent';
+
+  const brEl = document.getElementById('admin-browser-status');
+  if (brEl) {
+    const db = data.detected_browser;
+    if (db && db.detected) {
+      const activeTxt = db.running ? 'активен' : 'готов';
+      brEl.innerHTML = `<span class="mini-badge ${db.running ? 'emerald' : 'blue'}">${escapeHtml(db.name || 'browser')} (${escapeHtml(activeTxt)})</span>`;
+    } else {
+      brEl.innerHTML = '<span class="mini-badge amber">Не обнаружен</span>';
+    }
+  }
+
+  const olEl = document.getElementById('admin-ollama-status');
+  if (olEl) {
+    const ol = data.ollama_launcher || {};
+    const olOn = Boolean(data.ollama?.online);
+    const label = olOn ? 'Онлайн (:11434)' : (ol.installed ? 'Офлайн (установлен)' : 'Не установлен');
+    const cls = olOn ? 'emerald' : (ol.installed ? 'amber' : 'slate');
+    olEl.innerHTML = `<span class="mini-badge ${cls}">${escapeHtml(label)}</span>`;
+  }
+}
+
+function togglePoliciesAccordion(forceOpen) {
+  const body = document.getElementById('policies-accordion-body');
+  const arrow = document.getElementById('policies-arrow');
+  const btn = document.querySelector('.accordion-toggle');
+  if (!body) return;
+  const shouldOpen = typeof forceOpen === 'boolean' ? forceOpen : body.classList.contains('hidden');
+  body.classList.toggle('hidden', !shouldOpen);
+  if (arrow) arrow.textContent = shouldOpen ? '▾' : '▸';
+  if (btn) btn.setAttribute('aria-expanded', shouldOpen ? 'true' : 'false');
+  try { localStorage.setItem('zca_policies_open', shouldOpen ? 'true' : 'false'); } catch (e) {}
+}
+
+function initOrchResizer() {
+  const resizer = document.getElementById('orch-resizer');
+  const bottomPane = document.getElementById('orch-bottom-pane');
+  const view = document.getElementById('view-orchestrator');
+  if (!resizer || !bottomPane || !view) return;
+
+  try {
+    const savedH = Number(localStorage.getItem('zca_orch_bottom_h'));
+    if (savedH >= 210 && savedH <= 560) {
+      bottomPane.style.height = `${savedH}px`;
+    }
+  } catch (e) {}
+
+  let startY = 0;
+  let startH = 0;
+  let dragging = false;
+
+  const onMove = (ev) => {
+    if (!dragging) return;
+    const dy = startY - ev.clientY;
+    const maxH = Math.max(240, view.getBoundingClientRect().height - 190);
+    const nextH = Math.min(maxH, Math.max(210, startH + dy));
+    bottomPane.style.height = `${Math.round(nextH)}px`;
+    drawConnections();
+  };
+
+  const onUp = () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove('dragging');
+    document.body.style.userSelect = '';
+    try { localStorage.setItem('zca_orch_bottom_h', String(parseInt(bottomPane.style.height || '0', 10) || 290)); } catch (e) {}
+    window.removeEventListener('mousemove', onMove);
+    window.removeEventListener('mouseup', onUp);
+  };
+
+  resizer.addEventListener('mousedown', (ev) => {
+    ev.preventDefault();
+    dragging = true;
+    startY = ev.clientY;
+    startH = bottomPane.getBoundingClientRect().height;
+    resizer.classList.add('dragging');
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+  });
+}
+
 window.addEventListener('DOMContentLoaded', () => {
   renderTraces();
   renderGlobalModelSelect();
-  renderDagInspector();
   renderMetrics();
   renderCliTab();
-  if (window.lucide) lucide.createIcons();
+  renderMiniCharts();
+  initOrchResizer();
+  initTraceResizer();
+  try {
+    const polOpen = localStorage.getItem('zca_policies_open') === 'true';
+    togglePoliciesAccordion(polOpen);
+  } catch (e) {}
 
-  // Load real data from backend
+  const stage = document.getElementById('canvas-stage');
+  window.addEventListener('resize', drawConnections);
+  if (stage && typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(() => drawConnections()).observe(stage);
+  }
+
   fetchSystemStatus();
+  connectActivityStream();
   fetchAccountsAndModels();
   syncConnectedModels();
   fetchIdeIntegrations();
-  runDlpBench();
-  fetchRealHistoryIntoTraces();
+  fetchRealHistory();
   loadOrchestrationConfig();
 
-  // Periodic polling every 4s
   setInterval(fetchSystemStatus, 4000);
-
-  // Auto-check for updates after 2 seconds
-  setTimeout(() => {
-    checkUpdates({ autoPrompt: true });
-  }, 2000);
+  setInterval(tickQuotaCountdowns, 1000);
+  setTimeout(drawConnections, 80);
+  setTimeout(() => checkUpdates({ autoPrompt: true }), 2000);
 });

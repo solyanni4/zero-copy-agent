@@ -310,11 +310,18 @@ def test_account_toggle_and_ping_endpoints():
     assert t2.status_code == 200
     assert t2.json()["new_status"] == "active"
 
-    # Ping
-    p = client.post(f"/v1/providers/accounts/{acc_id}/ping")
-    assert p.status_code == 200
-    assert p.json()["status"] == "ok"
-    assert "latency_ms" in p.json()
+    # Ping (mocking HTTP /models so test stays offline and deterministic)
+    from unittest.mock import AsyncMock, MagicMock, patch
+    with patch("httpx.AsyncClient.get", new_callable=AsyncMock) as mock_get:
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.json.return_value = {"data": [{"id": "gpt-4o"}]}
+        mock_get.return_value = mock_resp
+
+        p = client.post(f"/v1/providers/accounts/{acc_id}/ping")
+        assert p.status_code == 200
+        assert p.json()["status"] == "ok"
+        assert "latency_ms" in p.json()
 
     # Clean up
     del_res = client.delete(f"/v1/providers/keys/{acc_id}")

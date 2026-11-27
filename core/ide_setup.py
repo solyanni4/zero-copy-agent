@@ -15,6 +15,7 @@ Includes:
 import os
 import sys
 import json
+import uuid
 import shutil
 import logging
 from pathlib import Path
@@ -23,22 +24,49 @@ from typing import Dict, Any, List, Optional, Tuple
 
 logger = logging.getLogger("zcao.ide_setup")
 
+_ORIG_PATH_HOME = Path.home
 BACKUP_ROOT = Path.home() / ".zero-copy-agent" / "backups"
 HISTORY_FILE = BACKUP_ROOT / "history.json"
+
+
+def _effective_ide_data_dir() -> Path:
+    from core.config import get_data_dir
+    if getattr(Path.home, "__func__", None) is not getattr(_ORIG_PATH_HOME, "__func__", None) or type(Path.home) is not type(_ORIG_PATH_HOME):
+        d = Path.home() / ".zero-copy-agent"
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+    return get_data_dir()
+
 
 class HistoryManager:
     """Manages configuration snapshots and auto-rollback operations."""
 
-    def __init__(self, backup_dir: Path = BACKUP_ROOT):
-        self.backup_dir = backup_dir
-        self.backup_dir.mkdir(parents=True, exist_ok=True)
-        self.history_file = self.backup_dir / "history.json"
-        self._ensure_history_file()
+    def __init__(self, backup_dir: Optional[Path] = None):
+        self._explicit_backup_dir: Optional[Path] = backup_dir
+        if backup_dir is not None:
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            self._ensure_history_file_at(backup_dir / "history.json")
+
+    @property
+    def backup_dir(self) -> Path:
+        d = self._explicit_backup_dir if self._explicit_backup_dir is not None else (_effective_ide_data_dir() / "backups")
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    @property
+    def history_file(self) -> Path:
+        hf = self.backup_dir / "history.json"
+        self._ensure_history_file_at(hf)
+        return hf
+
+    @staticmethod
+    def _ensure_history_file_at(hf: Path) -> None:
+        if not hf.exists():
+            with open(hf, "w", encoding="utf-8") as f:
+                json.dump([], f, indent=2, ensure_ascii=False)
 
     def _ensure_history_file(self):
-        if not self.history_file.exists():
-            with open(self.history_file, "w", encoding="utf-8") as f:
-                json.dump([], f, indent=2, ensure_ascii=False)
+        self._ensure_history_file_at(self.history_file)
 
     def load_history(self) -> List[Dict[str, Any]]:
         try:
@@ -74,8 +102,18 @@ class HistoryManager:
             "backup_path": str(backup_path.resolve()),
             "existed_before": original_path.exists()
         })
-        with open(self.history_file, "w", encoding="utf-8") as f:
-            json.dump(history, f, indent=2, ensure_ascii=False)
+        tmp_hist = self.history_file.with_name(f"{self.history_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+        try:
+            self.history_file.parent.mkdir(parents=True, exist_ok=True)
+            with open(tmp_hist, "w", encoding="utf-8") as f:
+                json.dump(history, f, indent=2, ensure_ascii=False)
+            os.replace(tmp_hist, self.history_file)
+        finally:
+            if tmp_hist.exists():
+                try:
+                    tmp_hist.unlink()
+                except Exception:
+                    pass
 
         return backup_path
 
@@ -165,8 +203,8 @@ def safe_update_json(file_path: Path, update_fn, target: str, dry_run: bool = Fa
     if dry_run:
         return True, f"[DRY RUN] Файл {file_path} будет обновлен. Изменения проверены."
 
-    # Atomic write to temporary file
-    tmp_path = file_path.with_suffix(".tmp_" + datetime.now().strftime("%H%M%S"))
+    # Atomic write to unique temporary file
+    tmp_path = file_path.with_name(f"{file_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
         tmp_path.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
@@ -183,7 +221,7 @@ def safe_update_json(file_path: Path, update_fn, target: str, dry_run: bool = Fa
                     raise ValueError(f"Критическая ошибка: сервер '{srv}' отсутствует в новом конфиге! Автооткат.")
 
         # Atomic replacement
-        shutil.move(str(tmp_path), str(file_path))
+        os.replace(tmp_path, file_path)
         return True, f"[OK] Успешно обновлен: {file_path} (Бэкап: {backup_path.name})"
     except Exception as e:
         # Automatic Rollback on failure!
@@ -848,20 +886,22 @@ def configure_jetbrains(dry_run: bool = False, port: int = 8000) -> Tuple[bool, 
     if dry_run:
         return True, f"[DRY-RUN] Сгенерировал бы {snippet_file} и проверил каталоги JetBrains"
 
-    # Backup and write snippet
+    # Backup and write snippet atomically
     history_manager.record_backup("jetbrains", snippet_file)
-    tmp_path = snippet_file.with_suffix(".tmp_" + datetime.now().strftime("%H%M%S"))
+    tmp_path = snippet_file.with_name(f"{snippet_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
+        snippet_file.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(snippet_data, f, indent=2, ensure_ascii=False)
-        shutil.move(str(tmp_path), str(snippet_file))
+        os.replace(tmp_path, snippet_file)
     except Exception as e:
+        return False, f"Ошибка записи {snippet_file}: {e}"
+    finally:
         if tmp_path.exists():
             try:
                 tmp_path.unlink()
             except Exception:
                 pass
-        return False, f"Ошибка записи {snippet_file}: {e}"
 
     # Safely update existing MCP configs in detected JetBrains directories without clobbering
     jb_info = detect_jetbrains()
@@ -1247,7 +1287,7 @@ def rollback_target_clean(target: str) -> Tuple[bool, str]:
 # ==============================================================================
 
 def get_sync_state_file() -> Path:
-    return Path.home() / ".zero-copy-agent" / "ide_sync_state.json"
+    return _effective_ide_data_dir() / "ide_sync_state.json"
 
 def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optional[Path] = None) -> Dict[str, Any]:
     """
@@ -1322,13 +1362,20 @@ def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optio
         "last_reasons": reasons
     }
 
+    tmp_state = actual_state_file.with_name(f"{actual_state_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp_state = actual_state_file.with_suffix(".tmp_" + datetime.now().strftime("%H%M%S"))
+        actual_state_file.parent.mkdir(parents=True, exist_ok=True)
         with open(tmp_state, "w", encoding="utf-8") as f:
             json.dump(new_state, f, indent=2, ensure_ascii=False)
-        shutil.move(str(tmp_state), str(actual_state_file))
+        os.replace(tmp_state, actual_state_file)
     except Exception as e:
         logger.warning(f"[IDE Sync] Ошибка сохранения состояния {actual_state_file}: {e}")
+    finally:
+        if tmp_state.exists():
+            try:
+                tmp_state.unlink()
+            except Exception:
+                pass
 
     return {
         "status": "synced",

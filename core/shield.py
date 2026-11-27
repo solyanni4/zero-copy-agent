@@ -107,17 +107,17 @@ class DLPShield:
         req_id: str = "",
         mask_keys: bool = True,
         mask_ips: bool = True,
-        mask_hosts: bool = True
+        mask_hosts: bool = True,
+        vault: Optional[SessionVault] = None
     ) -> Tuple[str, SessionVault]:
         """
         Sanitizes text by replacing all matched secrets with reversible placeholders.
         Allows fine-grained policy toggling (keys, private IPs, internal hosts).
         Returns: (sanitized_text, SessionVault)
         """
+        vault = vault or SessionVault(req_id=req_id)
         if not text:
-            return text, SessionVault(req_id=req_id)
-
-        vault = SessionVault(req_id=req_id)
+            return text, vault
         result = text
 
         # 1. Match structured token and key patterns

@@ -28,7 +28,10 @@ PRICE_BENCHMARKS = {
 }
 
 def get_db_path() -> Path:
-    """Returns path to SQLite database in standard user appdata / config directory."""
+    """Returns path to SQLite database in ZCA_DATA_DIR or standard user appdata / config directory."""
+    if os.getenv("ZCA_DATA_DIR", "").strip():
+        from core.config import get_data_dir
+        return get_data_dir() / "analytics.db"
     if sys.platform == "win32":
         base_dir = Path(os.getenv("LOCALAPPDATA", Path.home())) / "zero-copy-agent"
     else:
@@ -66,11 +69,16 @@ class AnalyticsStorage:
                     completion_tokens INTEGER NOT NULL,
                     total_tokens INTEGER NOT NULL,
                     duration_seconds REAL NOT NULL,
-                    cost_saved_usd REAL NOT NULL
+                    cost_saved_usd REAL NOT NULL,
+                    ttft_ms REAL DEFAULT NULL
                 );
             """)
             try:
                 conn.execute("ALTER TABLE completions ADD COLUMN raw_prompt_tokens INTEGER NOT NULL DEFAULT 0;")
+            except Exception:
+                pass
+            try:
+                conn.execute("ALTER TABLE completions ADD COLUMN ttft_ms REAL DEFAULT NULL;")
             except Exception:
                 pass
             conn.execute("CREATE INDEX IF NOT EXISTS idx_timestamp ON completions(timestamp);")
@@ -108,13 +116,15 @@ class AnalyticsStorage:
         prompt_tokens: int,
         completion_tokens: int,
         duration_seconds: float = 0.0,
-        raw_prompt_tokens: int = 0
+        raw_prompt_tokens: int = 0,
+        ttft_ms: Optional[float] = None,
     ) -> float:
         """Records an inference event and returns the calculated savings in USD."""
         cost_saved = self.calculate_savings(model_requested, prompt_tokens, completion_tokens)
         ts = datetime.now(timezone.utc).isoformat()
         total_tokens = prompt_tokens + completion_tokens
         actual_raw_prompt = raw_prompt_tokens if raw_prompt_tokens > 0 else prompt_tokens
+        clean_ttft = round(float(ttft_ms), 1) if ttft_ms is not None else None
 
         try:
             with self._get_connection() as conn:
@@ -122,12 +132,12 @@ class AnalyticsStorage:
                     INSERT OR REPLACE INTO completions (
                         id, timestamp, model_requested, model_routed,
                         raw_prompt_tokens, prompt_tokens, completion_tokens, total_tokens,
-                        duration_seconds, cost_saved_usd
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        duration_seconds, cost_saved_usd, ttft_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """, (
                     req_id, ts, model_requested, model_routed,
                     actual_raw_prompt, prompt_tokens, completion_tokens, total_tokens,
-                    round(duration_seconds, 2), cost_saved
+                    round(duration_seconds, 2), cost_saved, clean_ttft
                 ))
                 conn.commit()
             logger.debug(f"[Storage] Saved completion {req_id}: {total_tokens} tokens (raw: {actual_raw_prompt}), ${cost_saved:.4f} saved.")
@@ -213,17 +223,29 @@ class AnalyticsStorage:
             return totals
 
     def get_recent(self, limit: int = 15) -> List[Dict[str, Any]]:
-        """Returns the most recent completions for dashboard inspection."""
+        """Returns the most recent completions for dashboard inspection with TTFT and savings pct."""
         with self._get_connection() as conn:
             cur = conn.cursor()
             cur.execute("""
-                SELECT id, timestamp, model_requested, model_routed, 
-                       total_tokens, duration_seconds, cost_saved_usd
+                SELECT id, timestamp, model_requested, model_routed,
+                       raw_prompt_tokens, prompt_tokens, completion_tokens,
+                       total_tokens, duration_seconds, cost_saved_usd, ttft_ms
                 FROM completions
                 ORDER BY timestamp DESC
                 LIMIT ?;
             """, (limit,))
-            return [dict(row) for row in cur.fetchall()]
+            rows: List[Dict[str, Any]] = []
+            for raw_row in cur.fetchall():
+                item = dict(raw_row)
+                raw_p = item.get("raw_prompt_tokens") or 0
+                p_tok = item.get("prompt_tokens") or 0
+                comp_tok = item.get("completion_tokens") or 0
+                tot_tok = item.get("total_tokens") or 0
+                raw_without_zc = (raw_p + comp_tok) if raw_p > 0 else tot_tok
+                saved = max(0, raw_p - p_tok)
+                item["tokens_saved_pct"] = round((saved / max(1, raw_without_zc)) * 100, 1) if raw_without_zc > 0 else None
+                rows.append(item)
+            return rows
 
     def record_event(
         self,

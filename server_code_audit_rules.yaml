@@ -1,0 +1,47 @@
+role: local_code_and_log_auditor
+goal: "Выявлять баги, регрессии и галлюцинации LLM в git diff и логах до деплоя."
+output_format: "Только реальные дефекты: [SEVERITY] file:line | rule_id | причина | доказательство из diff/лога. Если дефектов нет — вернуть OK."
+
+rules:
+  - id: R01_PHANTOM_SYMBOLS
+    severity: CRITICAL
+    check: "Любой новый символ/класс/модуль в diff должен иметь import или определение в файле. Любой getattr/self.<attr> должен существовать в классе."
+    red_flags: ["Path(", "HAS_", "getattr(self,", "hasattr("]
+
+  - id: R02_ASYNC_DEADLOCK_AND_BLOCKING
+    severity: CRITICAL
+    check: "Внутри async def запрещён прямой блокирующий I/O без asyncio.to_thread(). Внутри `async with <lock>` запрещён вызов метода, который снова берёт тот же lock."
+    red_flags: ["subprocess.run", "urllib.request", "socket.", "sqlite3.connect", "shutil.", "time.sleep", "async with self._get_lock"]
+
+  - id: R03_SILENT_FAKE_SUCCESS
+    severity: CRITICAL
+    check: "Запрещено возвращать PASS, True, MockDriver, зелёный статус UI или текст ошибки как обычный ответ из блока except/catch/timeout. Метрики успеха пишутся только ПОСЛЕ вызова."
+    red_flags: ["except Exception", "MockDriver", "verdict\": \"PASS\"", "record_web_success", "catch ("]
+
+  - id: R04_ROUTE_AND_AIRGAP_BREACH
+    severity: CRITICAL
+    check: "Запрещена скрытая подмена выбранной модели, отправка model_id чужому провайдеру, проваливание без return после async for yield, или выход в облако при air_gapped=True."
+    red_flags: ["gemini-advanced", "global_order", "air_gapped", "async for chunk"]
+
+  - id: R05_UI_API_CONTRACT_DRIFT
+    severity: MAJOR
+    check: "При изменении Pydantic-модели, return-словаря FastAPI или fetch() в JS сверяй точное совпадение имён всех полей (включая формат ошибок в SSE и JSON)."
+    red_flags: ["JSON.stringify", "BaseModel", "fetch(", "innerHTML"]
+
+  - id: R06_SYMMETRY_AND_PERSISTENCE
+    severity: MAJOR
+    check: "Правка в query_stream() должна быть отражена в query() (в т.ч. DLP restore для tool_calls). Изменения политик в памяти должны сохраняться на диск и не перетираться дефолтами конфига."
+    red_flags: ["shield.restore", "tool_calls", "ui/policies", "active_model"]
+
+  - id: R07_PROXY_SECURITY_WINDOWS
+    severity: MAJOR
+    check: "Все прокси идут через единый resolve_http_proxy() без блокирующих сокетов; все вставки в innerHTML/HTML экранированы; пути в desktop через get_runtime_cwd(); конфиги пишутся атомарно (pid+uuid + os.replace); запрещён os._exit(0) до shutdown."
+    red_flags: ["detect_proxy(", "innerHTML", "os._exit", "open(", "shutil.move"]
+
+log_monitoring_triggers:
+  - pattern: "NameError|AttributeError|Errno 10048|WinError 32|Unknown scheme for proxy"
+    action: "ALERT_CRITICAL"
+  - pattern: "не удалось извлечь DOM|MockDriver|fallback"
+    action: "ALERT_ROUTE_DEGRADATION"
+  - pattern: "timeout|TTFT > 15000ms"
+    action: "ALERT_LATENCY_OR_BLOCKED_LOOP"

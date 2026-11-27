@@ -4,10 +4,13 @@ OpenAI-compatible Sidecar Gateway & Native Model Context Protocol (MCP) Server.
 Routes Web Chat Subscriptions, Local Ollama GPU, and provides tools for Antigravity, Cursor & Claude.
 """
 import json
+import html
 import time
 import uuid
 import os
 import sys
+import shutil
+import asyncio
 import subprocess
 from pathlib import Path
 import logging
@@ -15,7 +18,7 @@ from contextlib import asynccontextmanager
 from typing import AsyncGenerator, Optional, Dict, List, Any
 import httpx
 import uvicorn
-from fastapi import FastAPI, HTTPException, Request, Body
+from fastapi import FastAPI, HTTPException, Request, Body, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
@@ -34,6 +37,7 @@ from core.models import (
     ModelCard,
     ModelListResponse,
     PlaygroundRequest,
+    ProbeProviderRequest,
     StreamChoice,
     Usage,
 )
@@ -46,6 +50,7 @@ from core.attribution import should_inject_signature, get_response_headers, get_
 from core.healer import config_healer
 from core.ide_setup import scan_all, configure_targets, history_manager, test_connection, test_connection_async, print_config_snippet, sync_ide_if_needed
 from core.registry import model_registry
+from core.activity_tracker import activity_tracker
 
 if sys.platform == "win32":
     try:
@@ -68,13 +73,13 @@ sync_mesh_from_subscriptions()
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Auto-heal configuration on startup
-    sub_cfg, heal_mods = config_healer.load_or_create()
-    sync_mesh_from_subscriptions(sub_cfg)
+    # Auto-heal configuration on startup off the event loop
+    sub_cfg, heal_mods = await asyncio.to_thread(config_healer.load_or_create)
+    await asyncio.to_thread(sync_mesh_from_subscriptions, sub_cfg)
 
     # Smart auto-sync IDEs on startup if version changed or new IDE detected
     try:
-        sync_res = sync_ide_if_needed(current_version=__version__, port=config.server.port)
+        sync_res = await asyncio.to_thread(sync_ide_if_needed, __version__, config.server.port)
         if sync_res.get("status") == "synced":
             targets_str = ", ".join(sync_res.get("synced_targets", []))
             print(f"  [IDE Auto-Sync] Синхронизированы конфигурации: {targets_str}")
@@ -87,7 +92,7 @@ async def lifespan(app: FastAPI):
     print(f"  [ZCA] zero-copy-agent v{__version__} is active!")
     print(f"=======================================================")
     print(f"  API Endpoint : http://{client_host}:{config.server.port}/v1")
-    print(f"  MCP Server   : http://{client_host}:{config.server.port}/sse")
+    print(f"  MCP Server   : http://{client_host}:{config.server.port}/mcp (Streamable HTTP) | /sse (SSE)")
     print(f"  Default Model: {config.models.default}")
     if heal_mods:
         print(f"  Config Healer: {len(heal_mods)} auto-repairs executed [OK]")
@@ -98,15 +103,71 @@ async def lifespan(app: FastAPI):
     print(f"     • Model    : gemini-4-neon / cascade:architect")
     print(f"")
     print(f"  [MCP] Antigravity & Cursor MCP Config:")
-    print(f"     • URL      : http://{client_host}:{config.server.port}/sse")
+    print(f"     • Antigravity (HTTP): http://{client_host}:{config.server.port}/mcp")
+    print(f"     • Cursor/Windsurf   : http://{client_host}:{config.server.port}/sse")
     print(f"")
     print(f"  [Web] Live Analytics & Dashboard:")
     print(f"     http://{client_host}:{config.server.port}/")
     print(f"  [Info] (В браузере используйте 127.0.0.1 или localhost, не 0.0.0.0)")
     print(f"=======================================================\n")
     await engine.initialize()
+    try:
+        from core.browser_launcher import browser_launcher
+        browser_launcher.set_bridge_check_callback(lambda: len(_bridge_ws_clients) > 0)
+        engine.set_bridge_callbacks(
+            is_connected=lambda: len(_bridge_ws_clients) > 0,
+            send_prompt=_bridge_send_gemini_prompt,
+        )
+        existing_prof = browser_launcher.has_existing_profile()
+        if existing_prof is not None:
+            cfg_boot, _ = await asyncio.to_thread(config_healer.load_or_create)
+            has_gemini_web = any(
+                a.provider == "gemini" and a.auth_type == "browser_session" and a.status == "active"
+                for a in cfg_boot.accounts
+            )
+            if not has_gemini_web:
+                await asyncio.to_thread(
+                    config_healer.register_web_session,
+                    provider="gemini",
+                    account_id="gemini-web-primary",
+                    alias="GEMINI Web Session",
+                    profile_dir=str(existing_prof),
+                )
+                await asyncio.to_thread(sync_mesh_from_subscriptions)
+    except Exception:
+        pass
+
+    ollama_bg_task = None
+    if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+        async def _autostart_ollama_and_sync():
+            try:
+                from core.ollama_launcher import ollama_launcher
+                if await ollama_launcher.ensure_running(base_url=orchestrator.ollama.base_url):
+                    ol_models = await orchestrator.ollama.list_models()
+                    if ol_models:
+                        await asyncio.to_thread(config_healer.sync_discovered_models, "ollama", ol_models)
+                        await model_registry.get_models(
+                            force_refresh=True, mesh=mesh, ollama_driver=orchestrator.ollama
+                        )
+            except Exception as ol_exc:
+                logging.getLogger("zca.main").debug(f"[Ollama AutoStart] Background sync note: {ol_exc}")
+
+        ollama_bg_task = asyncio.create_task(_autostart_ollama_and_sync())
+
     yield
     print("[INIT] Shutting down zero-copy-agent...")
+    if ollama_bg_task and not ollama_bg_task.done():
+        ollama_bg_task.cancel()
+    try:
+        from core.ollama_launcher import ollama_launcher
+        ollama_launcher.shutdown()
+    except Exception:
+        pass
+    try:
+        from core.browser_launcher import browser_launcher
+        browser_launcher.shutdown()
+    except Exception:
+        pass
     await engine.close()
 
 logger = logging.getLogger("zca.main")
@@ -240,13 +301,15 @@ def is_browser_request(request: Request) -> bool:
     return "text/html" in parts and "application/json" not in parts[:1]
 
 def render_styled_api_page(title: str, endpoint: str, data: dict, summary_html: str = "") -> HTMLResponse:
-    json_str = json.dumps(data, indent=2, ensure_ascii=False)
-    html = f"""<!DOCTYPE html>
+    safe_title = html.escape(str(title), quote=True)
+    safe_endpoint = html.escape(str(endpoint), quote=True)
+    safe_json_str = html.escape(json.dumps(data, indent=2, ensure_ascii=False), quote=True)
+    page_html = f"""<!DOCTYPE html>
 <html lang="ru">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>{title} — Zero-Copy Agent</title>
+    <title>{safe_title} — Zero-Copy Agent</title>
     <link rel="icon" type="image/x-icon" href="/favicon.ico">
     <style>
         :root {{
@@ -379,8 +442,8 @@ def render_styled_api_page(title: str, endpoint: str, data: dict, summary_html: 
             <div class="title-group">
                 <img src="/favicon.ico" alt="Logo" style="width: 36px; height: 36px; border-radius: 50%; box-shadow: 0 0 10px rgba(88, 166, 255, 0.4);" />
                 <div>
-                    <h2 style="margin: 0; color: var(--title); font-size: 20px;">{title}</h2>
-                    <div style="font-size: 12px; color: #8b949e; margin-top: 4px;">Эндпоинт: <code>{endpoint}</code></div>
+                    <h2 style="margin: 0; color: var(--title); font-size: 20px;">{safe_title}</h2>
+                    <div style="font-size: 12px; color: #8b949e; margin-top: 4px;">Эндпоинт: <code>{safe_endpoint}</code></div>
                 </div>
             </div>
             <a href="/" class="btn btn-outline">Вернуться в Дашборд</a>
@@ -393,10 +456,10 @@ def render_styled_api_page(title: str, endpoint: str, data: dict, summary_html: 
                 <span style="font-weight: 600; color: var(--title); font-size: 14px;">Ответ API (JSON):</span>
                 <span class="badge">HTTP 200 OK</span>
             </div>
-            <pre><code id="jsonCode">{json_str}</code></pre>
+            <pre><code id="jsonCode">{safe_json_str}</code></pre>
             <div class="actions">
                 <button onclick="copyJson()" id="copyBtn" class="btn">Скопировать JSON</button>
-                <a href="{endpoint}?format=json" target="_blank" class="btn btn-outline">Сырой JSON (?format=json)</a>
+                <a href="{safe_endpoint}?format=json" target="_blank" class="btn btn-outline">Сырой JSON (?format=json)</a>
             </div>
         </div>
     </div>
@@ -413,13 +476,13 @@ def render_styled_api_page(title: str, endpoint: str, data: dict, summary_html: 
     </script>
 </body>
 </html>"""
-    return HTMLResponse(html)
+    return HTMLResponse(page_html)
 
 @app.get("/v1/analytics/savings")
 @app.get("/savings")
 async def get_savings_analytics(request: Request):
     """Returns token volume and calculated USD saved vs commercial API rates."""
-    data = analytics.get_summary()
+    data = await asyncio.to_thread(analytics.get_summary)
     if is_browser_request(request):
         total_saved = data.get("total_saved_usd", 0.0)
         today_saved = data.get("today_saved_usd", 0.0)
@@ -459,23 +522,29 @@ async def get_savings_analytics(request: Request):
 @app.get("/v1/analytics/history")
 async def get_completion_history():
     """Returns recent requests processed by the gateway."""
-    return analytics.get_recent()
+    return await asyncio.to_thread(analytics.get_recent)
+
+def _read_dashboard_html(path: str) -> Optional[str]:
+    if os.path.exists(path):
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    return None
 
 @app.get("/", response_class=HTMLResponse)
 @app.get("/ui", response_class=HTMLResponse)
 async def root_dashboard():
     """Unified desktop dashboard & monitoring interface."""
     index_file = os.path.join(STATIC_DIR, "index.html")
-    if os.path.exists(index_file):
-        with open(index_file, "r", encoding="utf-8") as f:
-            return HTMLResponse(f.read())
+    content = await asyncio.to_thread(_read_dashboard_html, index_file)
+    if content is not None:
+        return HTMLResponse(content)
 
     return HTMLResponse("<html><body><h3>zero-copy-agent</h3><p>UI loading error: static/index.html not found.</p></body></html>", status_code=500)
 
 @app.get("/v1/auth/status")
 async def get_auth_status():
     """Returns active status for web session and API providers."""
-    cfg, _ = config_healer.load_or_create()
+    cfg, _ = await asyncio.to_thread(config_healer.load_or_create)
     providers = {
         "gemini": {"active": False, "alias": None, "type": None},
         "chatgpt": {"active": False, "alias": None, "type": None},
@@ -528,22 +597,25 @@ async def app_minimize(request: Request):
 
 @app.post("/v1/app/quit")
 async def app_quit(request: Request):
-    """Triggers graceful termination of zero-copy-agent."""
+    """Triggers graceful termination of zero-copy-agent (awaits Uvicorn & Playwright teardown)."""
     d_app = getattr(request.app.state, "desktop_app", None)
+    uv_server = getattr(request.app.state, "uvicorn_server", None)
     if d_app:
         import threading
         threading.Thread(target=d_app.stop, daemon=True).start()
     else:
         import threading
-        import time
-        def _delayed_exit():
+        import signal
+        def _graceful_exit():
             time.sleep(0.3)
-            import os, signal
+            if uv_server is not None:
+                uv_server.should_exit = True
+                return
             try:
                 os.kill(os.getpid(), signal.SIGTERM)
             except Exception:
-                os._exit(0)
-        threading.Thread(target=_delayed_exit, daemon=True).start()
+                pass
+        threading.Thread(target=_graceful_exit, daemon=True).start()
     return {"status": "ok", "message": "Завершение работы"}
 
 
@@ -552,6 +624,7 @@ async def health_check(request: Request):
     """Health check endpoint for homelab monitors and clients."""
     ollama_ok = await orchestrator.ollama.is_authenticated()
     ollama_models = await orchestrator.ollama.list_models() if ollama_ok else []
+    savings_summary = await asyncio.to_thread(analytics.get_summary)
     data = {
         "status": "ok",
         "service": "zero-copy-agent",
@@ -566,7 +639,7 @@ async def health_check(request: Request):
         "ollama_available": ollama_ok,
         "ollama_models": ollama_models,
         "active_aliases": orchestrator.aliases,
-        "savings_summary": analytics.get_summary()
+        "savings_summary": savings_summary
     }
     if is_browser_request(request):
         summary = f"""
@@ -602,9 +675,10 @@ async def health_check(request: Request):
 @app.get("/v1/events")
 async def get_cognitive_events(limit: int = 30):
     """Returns recent cognitive trace events (DLP masking, BPE compression, cascades)."""
+    events = await asyncio.to_thread(analytics.get_recent_events, limit=limit)
     return {
         "status": "ok",
-        "events": analytics.get_recent_events(limit=limit)
+        "events": events
     }
 
 @app.get("/v1/models")
@@ -621,8 +695,8 @@ async def list_models(request: Request, include_inactive: bool = False, refresh:
             cards_html += f"""
             <div style="display:flex; justify-content:space-between; align-items:center; padding:10px 14px; background:#0d1117; border:1px solid #30363d; border-radius:6px; margin-bottom:8px;">
                 <div>
-                    <strong style="color:#f0f6fc; font-family:monospace; font-size:14px;">{m_id}</strong>
-                    <div style="font-size:11px; color:#8b949e; margin-top:3px;">Провайдер: <span style="color:#58a6ff;">{prov}</span></div>
+                    <strong style="color:#f0f6fc; font-family:monospace; font-size:14px;">{html.escape(str(m_id))}</strong>
+                    <div style="font-size:11px; color:#8b949e; margin-top:3px;">Провайдер: <span style="color:#58a6ff;">{html.escape(str(prov))}</span></div>
                 </div>
                 <span class="badge">[OK] Активна</span>
             </div>
@@ -645,12 +719,13 @@ async def list_models(request: Request, include_inactive: bool = False, refresh:
 @app.get("/v1/integrations/scan")
 async def api_scan_integrations():
     """Returns detected IDEs and AI agent configuration statuses."""
-    return {"status": "ok", "integrations": scan_all()}
+    integrations = await asyncio.to_thread(scan_all)
+    return {"status": "ok", "integrations": integrations}
 
 @app.post("/v1/integrations/apply/{target}")
 async def api_apply_integration(target: str):
     """Configures requested IDE or agent with pre-backup."""
-    results = configure_targets([target])
+    results = await asyncio.to_thread(configure_targets, [target])
     return {
         "status": "ok",
         "results": [{"target": r[0], "success": r[1], "message": r[2]} for r in results]
@@ -660,15 +735,16 @@ async def api_apply_integration(target: str):
 async def api_revert_integration(target: str):
     """Rolls back the target from its previous backup to clean state."""
     from core.ide_setup import rollback_target_clean
-    ok, msg = rollback_target_clean(target)
+    ok, msg = await asyncio.to_thread(rollback_target_clean, target)
     return {"status": "ok" if ok else "error", "message": msg, "results": [msg]}
 
 @app.get("/v1/system/hardware")
 async def api_get_hardware():
     """Returns detected hardware profile (GPU/VRAM/RAM/CPU) and model recommendations."""
+    import asyncio
     from core.hardware import get_hardware_profile
     from dataclasses import asdict
-    profile = get_hardware_profile()
+    profile = await asyncio.to_thread(get_hardware_profile)
     return {"status": "ok", "hardware": asdict(profile)}
 
 @app.get("/v1/system/update/check")
@@ -697,19 +773,31 @@ async def api_uninstall_system(payload: dict = Body(...)):
     if not payload.get("confirm", False):
         raise HTTPException(status_code=400, detail="Подтверждение обязательно (confirm: true)")
     from core.uninstaller import clean_uninstall_system
-    result = clean_uninstall_system(keep_backups=payload.get("keep_backups", False), orchestrator_instance=orchestrator)
+    result = await asyncio.to_thread(
+        clean_uninstall_system,
+        keep_backups=payload.get("keep_backups", False),
+        orchestrator_instance=orchestrator,
+    )
 
-    # Automatic clean termination of process
-    import threading, time, os
+    # Trigger clean shutdown waiting for Uvicorn / Playwright close
+    import threading, signal
     def _delayed_terminate():
-        time.sleep(0.8)
+        time.sleep(0.6)
         d_app = getattr(app.state, "desktop_app", None)
         if d_app:
             try:
                 d_app.stop()
-            except Exception:
-                pass
-        os._exit(0)
+                return
+            except Exception as e:
+                logging.debug(f"Desktop stop error during uninstall: {e}")
+        uv_server = getattr(app.state, "uvicorn_server", None)
+        if uv_server is not None:
+            uv_server.should_exit = True
+            return
+        try:
+            os.kill(os.getpid(), signal.SIGTERM)
+        except Exception:
+            pass
     threading.Thread(target=_delayed_terminate, daemon=True).start()
 
     return result
@@ -754,18 +842,28 @@ async def api_save_orchestration_config(payload: dict = Body(...)):
     if "auditor_model" in payload:
         config.cascade.auditor_model = payload["auditor_model"]
         orchestrator.reviewer_model = payload["auditor_model"]
+    def _build_role_cfg(role_payload: dict, current_role: Any) -> RoleConfig:
+        role_data = dict(role_payload)
+        if "fallback_order" not in role_data:
+            if isinstance(role_data.get("fallback"), list):
+                role_data["fallback_order"] = role_data.pop("fallback")
+            elif current_role is not None and getattr(current_role, "fallback_order", None) is not None:
+                role_data["fallback_order"] = list(current_role.fallback_order)
+        role_data.pop("fallback", None)
+        return RoleConfig(**role_data)
+
     if "planner" in payload and isinstance(payload["planner"], dict):
-        config.cascade.planner = RoleConfig(**payload["planner"])
+        config.cascade.planner = _build_role_cfg(payload["planner"], config.cascade.planner)
         if "primary" in payload["planner"]:
             config.cascade.architect_model = payload["planner"]["primary"]
             orchestrator.architect_model = payload["planner"]["primary"]
     if "coder" in payload and isinstance(payload["coder"], dict):
-        config.cascade.coder = RoleConfig(**payload["coder"])
+        config.cascade.coder = _build_role_cfg(payload["coder"], config.cascade.coder)
         if "primary" in payload["coder"]:
             config.cascade.coder_model = payload["coder"]["primary"]
             orchestrator.executor_model = payload["coder"]["primary"]
     if "reviewer" in payload and isinstance(payload["reviewer"], dict):
-        config.cascade.reviewer = RoleConfig(**payload["reviewer"])
+        config.cascade.reviewer = _build_role_cfg(payload["reviewer"], config.cascade.reviewer)
         if "primary" in payload["reviewer"]:
             config.cascade.auditor_model = payload["reviewer"]["primary"]
             orchestrator.reviewer_model = payload["reviewer"]["primary"]
@@ -787,22 +885,34 @@ async def api_save_orchestration_config(payload: dict = Body(...)):
     if "enable_architect_audit" in payload:
         config.cascade.enable_architect_audit = bool(payload["enable_architect_audit"])
         orchestrator.enable_architect_audit = bool(payload["enable_architect_audit"])
-    ok = save_config(config)
+    if getattr(config, "policies", None) is not None:
+        config.policies.architect_model = orchestrator.architect_model
+        config.policies.executor_model = orchestrator.executor_model
+        config.policies.reviewer_model = orchestrator.reviewer_model
+        config.policies.mode = orchestrator.mode
+        config.policies.max_rework_iterations = orchestrator.max_rework_iterations
+        config.policies.breakpoint_enabled = orchestrator.breakpoint_enabled
+    ok = await asyncio.to_thread(save_config, config)
     return {"status": "ok" if ok else "error", "message": "Настройки оркестрации успешно сохранены"}
 
 @app.delete("/v1/models/{model_id:path}")
 async def api_delete_model(model_id: str):
     """Removes model from user's subscriptions catalog atomically with backup."""
     from core.healer import config_healer
-    sub_cfg, _ = config_healer.load_or_create()
-    removed = False
-    for acc in sub_cfg.accounts:
-        new_models = [m for m in acc.models if m.id != model_id]
-        if len(new_models) < len(acc.models):
-            acc.models = new_models
-            removed = True
+    def _delete_model_sync() -> bool:
+        sub_cfg, _ = config_healer.load_or_create()
+        removed = False
+        for acc in sub_cfg.accounts:
+            new_models = [m for m in acc.models if m.id != model_id]
+            if len(new_models) < len(acc.models):
+                acc.models = new_models
+                removed = True
+        if removed:
+            config_healer.atomic_save(sub_cfg)
+        return removed
+
+    removed = await asyncio.to_thread(_delete_model_sync)
     if removed:
-        config_healer.atomic_save(sub_cfg)
         return {"status": "ok", "message": f"Модель {model_id} удалена из каталога"}
     return {"status": "ok", "message": f"Модель {model_id} не найдена в пользовательских аккаунтах"}
 
@@ -826,7 +936,7 @@ async def api_get_snippet(target: str):
 @app.get("/v1/subscriptions")
 async def api_get_subscriptions():
     """Returns self-healed subscriptions configuration with masked API keys."""
-    cfg, mods = config_healer.load_or_create()
+    cfg, mods = await asyncio.to_thread(config_healer.load_or_create)
     sub_dict = cfg.model_dump() if hasattr(cfg, "model_dump") else cfg.dict()
     for acc in sub_dict.get("accounts", []):
         raw_key = acc.get("api_key") or ""
@@ -834,6 +944,10 @@ async def api_get_subscriptions():
             acc["api_key"] = f"{raw_key[:4]}...{raw_key[-4:]}"
         elif raw_key:
             acc["api_key"] = "***"
+        if acc.get("secure_1psid"):
+            acc["secure_1psid"] = "***"
+        if acc.get("secure_1psidts"):
+            acc["secure_1psidts"] = "***"
     return {"status": "ok", "subscriptions": sub_dict, "healing_modifications": mods}
 
 @app.get("/v1/providers/presets")
@@ -851,26 +965,108 @@ async def api_get_provider_keys():
         "mesh_status": mesh.get_mesh_status()
     }
 
-@app.post("/v1/providers/keys")
-async def api_add_provider_key(request: AddKeyRequest):
-    """Adds or updates an API key for a provider, validating and registering it dynamically."""
-    if request.provider != "ollama" and (not request.api_key or len(request.api_key.strip()) < 8):
+@app.post("/v1/providers/probe")
+async def api_probe_provider(request: ProbeProviderRequest):
+    """Tests connectivity + auth and discovers models for openai_compatible, anthropic, or gemini without saving."""
+    from core.providers import probe_provider_account, build_httpx_client_kwargs, normalize_base_url
+
+    prov = (request.provider or request.name or "").strip().lower()
+    if prov == "ollama":
+        t0 = time.time()
+        base_url = (request.base_url or os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434").rstrip("/")
+        if not base_url.startswith(("http://", "https://")):
+            base_url = f"http://{base_url}"
+        base_url = base_url.replace("://0.0.0.0", "://127.0.0.1")
+        if base_url.endswith("/v1"):
+            base_url = base_url[:-3]
+        tags_url = f"{base_url}/api/tags"
+        try:
+            async with httpx.AsyncClient(**build_httpx_client_kwargs("direct", tags_url, 4.0)) as client:
+                r = await client.get(tags_url)
+                latency_ms = max(1, int((time.time() - t0) * 1000))
+                if r.status_code == 200:
+                    models = [m.get("name") for m in r.json().get("models", []) if m.get("name")]
+                    return {
+                        "status": "ok",
+                        "ok": True,
+                        "protocol": "openai_compatible",
+                        "base_url": f"{base_url}/v1",
+                        "latency_ms": latency_ms,
+                        "models": models,
+                        "detail": f"Ollama онлайн · моделей: {len(models)}",
+                    }
+                return {
+                    "status": "offline",
+                    "ok": False,
+                    "protocol": "openai_compatible",
+                    "base_url": f"{base_url}/v1",
+                    "latency_ms": latency_ms,
+                    "models": [],
+                    "detail": f"Ollama HTTP {r.status_code}",
+                }
+        except Exception as e:
+            return {
+                "status": "offline",
+                "ok": False,
+                "protocol": "openai_compatible",
+                "base_url": f"{base_url}/v1",
+                "latency_ms": None,
+                "models": [],
+                "detail": f"Ollama недоступен: {e}",
+            }
+
+    if not request.api_key or len(request.api_key.strip()) < 8:
         raise HTTPException(status_code=400, detail="API ключ не может быть короче 8 символов")
 
-    acc, mods = config_healer.add_account_key(
+    test_model = (request.models[0].strip() if request.models and request.models[0] else None)
+    result = await probe_provider_account(
+        protocol=request.protocol,
+        base_url=request.base_url,
+        api_key=request.api_key.strip(),
+        proxy=request.proxy or "auto",
+        provider=prov or None,
+        test_model=test_model,
+    )
+    return result
+
+@app.post("/v1/providers/keys")
+async def api_add_provider_key(request: AddKeyRequest):
+    """Adds or updates an API key or Gemini Web Cookies account, registering it dynamically."""
+    prov_label = (request.provider or request.name or request.id or "custom").strip()
+    is_gemini_cookies = (request.protocol or "").strip().lower() in ("gemini_web_cookies", "gemini-web-cookies", "gemini_web")
+    if is_gemini_cookies:
+        psid = (request.secure_1psid or "").strip()
+        if len(psid) < 8:
+            raise HTTPException(status_code=400, detail="Поле __Secure-1PSID обязательно и не может быть короче 8 символов")
+    elif prov_label.lower() != "ollama" and (not request.api_key or len(request.api_key.strip()) < 8):
+        raise HTTPException(status_code=400, detail="API ключ не может быть короче 8 символов")
+
+    acc, mods = await asyncio.to_thread(
+        config_healer.add_account_key,
         provider=request.provider,
         api_key=request.api_key,
         alias=request.alias,
         base_url=request.base_url,
-        models=request.models
+        models=request.models,
+        name=request.name,
+        account_id=request.id,
+        protocol=request.protocol,
+        proxy=request.proxy,
+        secure_1psid=request.secure_1psid,
+        secure_1psidts=request.secure_1psidts,
     )
-    sync_mesh_from_subscriptions()
+    await asyncio.to_thread(sync_mesh_from_subscriptions)
     await model_registry.get_models(force_refresh=True, mesh=mesh)
 
     return {
         "status": "ok",
-        "message": f"API-ключ для '{request.provider}' успешно добавлен и активирован",
+        "message": f"Провайдер '{acc.provider}' ({acc.protocol}) успешно добавлен и активирован",
         "account_id": acc.id,
+        "provider": acc.provider,
+        "protocol": acc.protocol,
+        "base_url": acc.base_url,
+        "proxy": acc.proxy or "auto",
+        "models": [m.id for m in acc.models],
         "modifications": mods
     }
 
@@ -878,8 +1074,7 @@ async def api_add_provider_key(request: AddKeyRequest):
 @app.delete("/v1/providers/keys/{account_id}")
 async def api_delete_account(account_id: str):
     """Removes an account by ID, closes browser context and cleans up profile folder if web session."""
-    import shutil
-    cfg, _ = config_healer.load_or_create()
+    cfg, _ = await asyncio.to_thread(config_healer.load_or_create)
     target_acc = next((a for a in cfg.accounts if a.id == account_id), None)
     if not target_acc:
         raise HTTPException(status_code=404, detail="Аккаунт с таким ID не найден")
@@ -890,31 +1085,33 @@ async def api_delete_account(account_id: str):
         profile_path = (get_runtime_cwd() / p_rel).resolve()
         if profile_path.exists() and profile_path.is_dir():
             try:
-                shutil.rmtree(profile_path, ignore_errors=True)
+                await asyncio.to_thread(shutil.rmtree, profile_path, ignore_errors=True)
                 logger.info(f"[Account] Deleted profile directory for '{account_id}': {profile_path}")
             except Exception as e:
                 logger.warning(f"[Account] Failed to remove profile dir for '{account_id}': {e}")
 
-    ok = config_healer.remove_account(account_id)
-    sync_mesh_from_subscriptions()
+    await asyncio.to_thread(config_healer.remove_account, account_id)
+    await asyncio.to_thread(sync_mesh_from_subscriptions)
     await model_registry.get_models(force_refresh=True, mesh=mesh)
     return {"status": "ok", "message": f"Аккаунт '{account_id}' успешно удален"}
 
 @app.post("/v1/providers/accounts/{account_id}/toggle")
 async def api_toggle_account(account_id: str):
     """Toggles account active/inactive status in subscriptions.yaml and updates registry."""
-    new_status = config_healer.toggle_account_status(account_id)
+    new_status = await asyncio.to_thread(config_healer.toggle_account_status, account_id)
     if not new_status:
         raise HTTPException(status_code=404, detail="Аккаунт не найден")
-    sync_mesh_from_subscriptions()
+    await asyncio.to_thread(sync_mesh_from_subscriptions)
     await model_registry.get_models(force_refresh=True, mesh=mesh)
     return {"status": "ok", "account_id": account_id, "new_status": new_status}
 
 @app.post("/v1/providers/web-auth/{provider}")
-async def api_web_auth(provider: str, account_id: Optional[str] = None):
-    """Launches interactive browser authentication in isolated subprocess for specific profile."""
+async def api_web_auth(provider: str, account_id: Optional[str] = None, launcher: bool = False):
+    """Launches interactive browser authentication via BrowserLauncher or isolated Playwright subprocess."""
+    from core.auth import PROVIDER_URLS
+
     prov = provider.strip().lower()
-    allowed_providers = {"gemini", "chatgpt", "claude", "deepseek", "qwen", "grok"}
+    allowed_providers = set(PROVIDER_URLS.keys())
     if prov not in allowed_providers:
         raise HTTPException(
             status_code=400,
@@ -922,12 +1119,14 @@ async def api_web_auth(provider: str, account_id: Optional[str] = None):
         )
 
     try:
+        cfg, _ = await asyncio.to_thread(config_healer.load_or_create)
         target_account_id = account_id
         if not target_account_id:
-            cfg, _ = config_healer.load_or_create()
             primary_id = f"{prov}-web-primary"
             primary_acc = next((a for a in cfg.accounts if a.id == primary_id and a.auth_type == "browser_session"), None)
-            if primary_acc and primary_acc.status == "active":
+            if launcher and primary_acc:
+                target_account_id = primary_id
+            elif primary_acc and primary_acc.status == "active":
                 existing_ids = {a.id for a in cfg.accounts}
                 idx = 2
                 while f"{prov}-web-{idx}" in existing_ids:
@@ -939,6 +1138,47 @@ async def api_web_auth(provider: str, account_id: Optional[str] = None):
         # Release background engine context for this specific account only
         logger.info(f"[Web Auth] Closing background context for account '{target_account_id}' before interactive auth...")
         await engine.close_account(target_account_id)
+
+        default_alias = f"{prov.upper()} Web Session" if target_account_id == f"{prov}-web-primary" else f"{prov.upper()} Web Session ({target_account_id})"
+
+        if launcher:
+            from core.browser_launcher import browser_launcher
+            detected = browser_launcher.detect_browser()
+            if detected is not None:
+                profile_path = browser_launcher.get_profile_dir(detected.family)
+                acc, _ = await asyncio.to_thread(
+                    config_healer.register_web_session,
+                    provider=prov,
+                    account_id=target_account_id,
+                    alias=default_alias,
+                    profile_dir=str(profile_path),
+                )
+                await asyncio.to_thread(sync_mesh_from_subscriptions)
+                await model_registry.get_models(force_refresh=True, mesh=mesh)
+
+                target_url = PROVIDER_URLS[prov]
+                launch_res = await asyncio.to_thread(
+                    browser_launcher.launch_for_login,
+                    target_url,
+                )
+                return {
+                    "status": "started",
+                    "provider": prov,
+                    "account_id": acc.id,
+                    "alias": acc.alias,
+                    "browser": launch_res.get("browser"),
+                    "accounts": await asyncio.to_thread(config_healer.list_accounts_masked),
+                    "message": f"Окно авторизации для {prov.upper()} ({acc.id}) запущено",
+                }
+
+        acc, _ = await asyncio.to_thread(
+            config_healer.register_web_session,
+            provider=prov,
+            account_id=target_account_id,
+            alias=default_alias,
+        )
+        await asyncio.to_thread(sync_mesh_from_subscriptions)
+        await model_registry.get_models(force_refresh=True, mesh=mesh)
 
         if getattr(sys, "frozen", False):
             cmd = [sys.executable, "--auth", prov, "--account-id", target_account_id]
@@ -952,8 +1192,10 @@ async def api_web_auth(provider: str, account_id: Optional[str] = None):
         return {
             "status": "started",
             "provider": prov,
-            "account_id": target_account_id,
-            "message": f"Окно авторизации для {prov.upper()} ({target_account_id}) запущено"
+            "account_id": acc.id,
+            "alias": acc.alias,
+            "accounts": await asyncio.to_thread(config_healer.list_accounts_masked),
+            "message": f"Окно авторизации для {prov.upper()} ({acc.id}) запущено"
         }
     except Exception as e:
         logger.exception(f"Failed to spawn auth process for {prov}: {e}")
@@ -963,7 +1205,7 @@ async def api_web_auth(provider: str, account_id: Optional[str] = None):
 async def api_ping_account(account_id: str):
     """Measures real latency and live authentication status to the provider account."""
     t0 = time.time()
-    cfg, _ = config_healer.load_or_create()
+    cfg, _ = await asyncio.to_thread(config_healer.load_or_create)
     acc = next((a for a in cfg.accounts if a.id == account_id), None)
     if not acc:
         raise HTTPException(status_code=404, detail="Аккаунт не найден")
@@ -974,46 +1216,103 @@ async def api_ping_account(account_id: str):
 
     if acc.provider == "ollama" or acc.auth_type in ("local", "local_ollama"):
         try:
+            from core.providers import build_httpx_client_kwargs
             raw_url = getattr(acc, "base_url", None) or os.getenv("OLLAMA_HOST") or "http://127.0.0.1:11434"
             if not raw_url.startswith("http://") and not raw_url.startswith("https://"):
                 raw_url = f"http://{raw_url}"
             base_url = raw_url.replace("://0.0.0.0", "://127.0.0.1").rstrip("/")
-            is_local = any(h in base_url for h in ("127.0.0.1", "localhost", "::1", "0.0.0.0"))
-            async with httpx.AsyncClient(timeout=2.5, trust_env=not is_local) as client:
-                r = await client.get(f"{base_url}/api/tags")
+            if base_url.endswith("/v1"):
+                base_url = base_url[:-3]
+            if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+                from core.ollama_launcher import ollama_launcher
+                await ollama_launcher.ensure_running(base_url=base_url)
+            tags_url = f"{base_url}/api/tags"
+            async with httpx.AsyncClient(**build_httpx_client_kwargs("direct", tags_url, 2.5)) as client:
+                r = await client.get(tags_url)
                 if r.status_code == 200:
                     is_ok = True
                     latency_ms = max(1, int((time.time() - t0) * 1000))
                     status_detail = "Ollama онлайн"
+                    try:
+                        tags_data = r.json()
+                        discovered = [m.get("name") for m in tags_data.get("models", []) if m.get("name")]
+                        if discovered:
+                            await asyncio.to_thread(config_healer.sync_discovered_models, "ollama", discovered)
+                    except Exception:
+                        pass
                 else:
                     status_detail = f"Ollama HTTP {r.status_code}"
         except Exception as e:
             status_detail = f"Ollama недоступен: {e}"
     elif acc.auth_type == "api_key" and acc.api_key:
-        latency_ms = max(1, int((time.time() - t0) * 1000))
-        is_ok = True
-        status_detail = "API-ключ активен"
+        from core.providers import probe_provider_account, normalize_protocol
+        acc_proto = normalize_protocol(getattr(acc, "protocol", None), provider=acc.provider, base_url=getattr(acc, "base_url", None))
+        acc_proxy = getattr(acc, "proxy", None) or "auto"
+        first_model = acc.models[0].id if getattr(acc, "models", None) else None
+        probe_res = await probe_provider_account(
+            protocol=acc_proto,
+            base_url=getattr(acc, "base_url", None),
+            api_key=acc.api_key,
+            proxy=acc_proxy,
+            provider=acc.provider,
+            test_model=first_model,
+            timeout_seconds=8.0,
+        )
+        is_ok = bool(probe_res.get("ok"))
+        latency_ms = probe_res.get("latency_ms")
+        status_detail = probe_res.get("detail") or ("API-ключ активен" if is_ok else "Недоступен")
+        if is_ok:
+            mesh.record_success(acc.provider, acc.api_key)
+        else:
+            mesh.record_failure(acc.provider, acc.api_key, 401 if "401" in status_detail or "403" in status_detail else 500)
+    elif acc.auth_type == "gemini_web_cookies" or acc.protocol == "gemini_web_cookies":
+        from core.drivers.gemini_web_cookies import gemini_web_cookies_pool
+        driver = gemini_web_cookies_pool.get_driver(
+            account_id=acc.id,
+            secure_1psid=getattr(acc, "secure_1psid", "") or "",
+            secure_1psidts=getattr(acc, "secure_1psidts", None),
+            proxy=getattr(acc, "proxy", None) or "auto",
+        )
+        health_res = await driver.check_health()
+        is_ok = bool(health_res.get("ok"))
+        latency_ms = health_res.get("latency_ms")
+        status_detail = health_res.get("detail") or ("Сессия активна" if is_ok else "Ошибка сессии")
     elif acc.auth_type == "browser_session":
         try:
-            ready = await engine.ensure_account_ready(account_id)
-            if ready:
-                driver = engine.get_driver(account_id)
-                t_auth0 = time.time()
-                is_auth = await driver.is_authenticated()
-                latency_ms = max(1, int((time.time() - t_auth0) * 1000))
-                if is_auth:
-                    is_ok = True
-                    status_detail = "Веб-сессия авторизована"
-                    from core.mesh import mesh
-                    mesh.record_web_success(acc.provider, account_id)
+            from core.browser_launcher import browser_launcher
+            from core.auth import PROVIDER_URLS
+
+            # Priority 1: Active Browser Bridge (WebSocket) — never launch background Chrome
+            if _bridge_ws_clients:
+                t_ping0 = time.time()
+                try:
+                    await _send_bridge_rpc("bridge_ping", timeout=2.0)
+                except Exception:
+                    pass
+                latency_ms = max(1, int((time.time() - t_ping0) * 1000))
+                is_ok = True
+                status_detail = f"Browser Bridge (WS) · {latency_ms} ms"
+                logger.info(f"[Ping] {account_id} -> {status_detail}")
+                mesh.record_web_success(acc.provider, account_id)
+            else:
+                # Priority 2: Autonomous on-demand Isolated Chrome (CDP)
+                t_cdp0 = time.time()
+                target_url = PROVIDER_URLS.get(acc.provider, "https://gemini.google.com/app")
+                cdp_url = await browser_launcher.ensure_cdp_running(url=target_url, timeout=10.0)
+                if cdp_url:
+                    cdp_ok, cdp_msg = await engine.ping_cdp(cdp_url, acc.provider)
+                    latency_ms = max(1, int((time.time() - t_cdp0) * 1000))
+                    is_ok = cdp_ok
+                    status_detail = f"{cdp_msg} · {latency_ms} ms" if cdp_ok else cdp_msg
+                    logger.info(f"[Ping] {account_id} -> {status_detail}")
+                    if cdp_ok:
+                        mesh.record_web_success(acc.provider, account_id)
+                    else:
+                        mesh.record_web_failure(acc.provider, account_id)
                 else:
                     is_ok = False
-                    status_detail = "Требуется авторизация (вход не выполнен)"
-                    from core.mesh import mesh
+                    status_detail = "Не удалось запустить Isolated Chrome (CDP) и Browser Bridge (WS) не подключён"
                     mesh.record_web_failure(acc.provider, account_id)
-            else:
-                is_ok = False
-                status_detail = "Не удалось открыть контекст браузера"
         except Exception as e:
             logger.error(f"[Ping] Error pinging browser account {account_id}: {e}")
             is_ok = False
@@ -1025,7 +1324,8 @@ async def api_ping_account(account_id: str):
         "status": "ok" if is_ok else "offline",
         "account_id": account_id,
         "latency_ms": latency_ms,
-        "detail": status_detail
+        "detail": status_detail,
+        "message": status_detail,
     }
 
 @app.post("/v1/playground/run")
@@ -1038,10 +1338,38 @@ async def api_playground_run(request: PlaygroundRequest):
     req_id = f"play-{uuid.uuid4().hex[:8]}"
     start_time = time.time()
 
-    content = await orchestrator.query(request.prompt, model_id, req_id=req_id, inject_signature=True)
+    activity_tracker.log_event(
+        req_id=req_id,
+        status="started",
+        source="Web UI",
+        action="playground.run",
+        requested_model=model_id,
+    )
+    try:
+        content = await orchestrator.query(request.prompt, model_id, req_id=req_id, inject_signature=True)
+    except Exception as exc:
+        if activity_tracker.is_request_active(req_id):
+            activity_tracker.log_event(
+                req_id=req_id,
+                status="error",
+                source="Web UI",
+                action="playground.run",
+                requested_model=model_id,
+                error=str(exc),
+            )
+        raise
+    if activity_tracker.is_request_active(req_id):
+        activity_tracker.log_event(
+            req_id=req_id,
+            status="done",
+            source="Web UI",
+            action="playground.run",
+            requested_model=model_id,
+            duration_ms=max(1, int((time.time() - start_time) * 1000)),
+        )
     duration_ms = int((time.time() - start_time) * 1000)
 
-    recent_events = analytics.get_recent_events(limit=6)
+    recent_events = await asyncio.to_thread(analytics.get_recent_events, limit=6)
     req_events = [e for e in recent_events if (e.get("req_id") or e.get("request_id")) == req_id]
 
     dlp_masked = sum(1 for e in req_events if e.get("stage") == "dlp_sanitized")
@@ -1058,6 +1386,160 @@ async def api_playground_run(request: PlaygroundRequest):
         "request_id": req_id
     }
 
+_bridge_ws_clients: set = set()
+_bridge_pending: Dict[str, asyncio.Future] = {}
+
+
+async def _send_bridge_rpc(msg_type: str, payload: Optional[Dict[str, Any]] = None, timeout: float = 90.0) -> Dict[str, Any]:
+    """Sends a command over active Browser Bridge WebSocket and awaits matching response."""
+    if not _bridge_ws_clients:
+        raise RuntimeError("Browser Bridge WebSocket не подключён.")
+    req_id = f"rpc-{uuid.uuid4().hex[:10]}"
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    _bridge_pending[req_id] = fut
+
+    msg = {"type": msg_type, "request_id": req_id}
+    if payload:
+        msg.update(payload)
+    raw = json.dumps(msg, ensure_ascii=False)
+
+    sent = False
+    dead = []
+    for ws in list(_bridge_ws_clients):
+        try:
+            await ws.send_text(raw)
+            sent = True
+            break
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _bridge_ws_clients.discard(ws)
+
+    if not sent:
+        _bridge_pending.pop(req_id, None)
+        raise RuntimeError("Не удалось отправить команду в Browser Bridge WebSocket.")
+
+    try:
+        return await asyncio.wait_for(fut, timeout=timeout)
+    finally:
+        _bridge_pending.pop(req_id, None)
+
+
+async def _bridge_send_gemini_prompt(prompt: str, model_id: str = "gemini-advanced") -> Dict[str, Any]:
+    return await _send_bridge_rpc(
+        "gemini_prompt",
+        {"prompt": prompt, "model": model_id, "url": "https://gemini.google.com/app"},
+        timeout=95.0,
+    )
+
+
+@app.websocket("/v1/bridge/ws")
+async def bridge_websocket_endpoint(websocket: WebSocket):
+    """WebSocket channel for Chrome Bridge extension commands (e.g. fetch_gemini_usage, gemini_prompt)."""
+    await websocket.accept()
+    _bridge_ws_clients.add(websocket)
+    try:
+        while True:
+            raw = await websocket.receive_text()
+            try:
+                msg = json.loads(raw)
+            except Exception:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            mtype = msg.get("type")
+            req_id = msg.get("request_id")
+            if mtype == "usage_result":
+                payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+                mesh.update_bridge_usage(payload)
+            elif mtype in ("gemini_prompt_result", "bridge_ping_result") and req_id and req_id in _bridge_pending:
+                fut = _bridge_pending.get(req_id)
+                if fut and not fut.done():
+                    payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else msg
+                    fut.set_result(payload)
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        logger.debug(f"[Bridge WS] Disconnected: {e}")
+    finally:
+        _bridge_ws_clients.discard(websocket)
+
+
+@app.post("/v1/bridge/usage")
+async def api_bridge_usage_ingest(payload: Dict[str, Any] = Body(...)):
+    """Receives parsed Gemini /usage snapshot from Chrome Bridge extension."""
+    snapshot = mesh.update_bridge_usage(payload)
+    return {"status": "ok", "bridge_usage": snapshot}
+
+
+@app.post("/v1/bridge/usage/refresh")
+async def api_bridge_usage_refresh():
+    """Sends fetch_gemini_usage command to connected Chrome Bridge extension (auto-picking up existing profile)."""
+    from core.browser_launcher import browser_launcher
+
+    existing_prof = browser_launcher.has_existing_profile()
+    if existing_prof is not None:
+        cfg_cur, _ = await asyncio.to_thread(config_healer.load_or_create)
+        has_gemini_web = any(
+            a.provider == "gemini" and a.auth_type == "browser_session" and a.status == "active"
+            for a in cfg_cur.accounts
+        )
+        if not has_gemini_web:
+            await asyncio.to_thread(
+                config_healer.register_web_session,
+                provider="gemini",
+                account_id="gemini-web-primary",
+                alias="GEMINI Web Session",
+                profile_dir=str(existing_prof),
+            )
+            await asyncio.to_thread(sync_mesh_from_subscriptions)
+            await model_registry.get_models(force_refresh=True, mesh=mesh)
+
+        if not _bridge_ws_clients and getattr(config.browser, "auto_launch_browser", True):
+            await browser_launcher.ensure_background_running()
+
+    if not _bridge_ws_clients:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "code": "bridge_disconnected",
+                "detail": "Расширение Browser Bridge не подключено по WebSocket (/v1/bridge/ws).",
+                "accounts": await asyncio.to_thread(config_healer.list_accounts_masked),
+            },
+        )
+    req_id = f"usage-{uuid.uuid4().hex[:8]}"
+    cmd_str = json.dumps({"type": "fetch_gemini_usage", "request_id": req_id}, ensure_ascii=False)
+    sent = 0
+    dead = []
+    for ws in list(_bridge_ws_clients):
+        try:
+            await ws.send_text(cmd_str)
+            sent += 1
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        _bridge_ws_clients.discard(ws)
+
+    if sent == 0:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "error",
+                "code": "bridge_disconnected",
+                "detail": "Расширение Browser Bridge не подключено по WebSocket (/v1/bridge/ws).",
+                "accounts": await asyncio.to_thread(config_healer.list_accounts_masked),
+            },
+        )
+    return {
+        "status": "dispatched",
+        "request_id": req_id,
+        "clients": sent,
+        "accounts": await asyncio.to_thread(config_healer.list_accounts_masked),
+    }
+
+
 @app.get("/v1/onboarding/status")
 async def api_get_onboarding_status():
     """Returns step-by-step progress and readiness for the Onboarding Wizard (Phase 2)."""
@@ -1067,14 +1549,14 @@ async def api_get_onboarding_status():
     step1_ok = ollama_ready and len([m for m in ollama_models if "embed" not in m.lower()]) > 0
 
     # Step 2: Cloud Keys & Web Session
-    accounts = config_healer.list_accounts_masked()
+    accounts = await asyncio.to_thread(config_healer.list_accounts_masked)
     active_accounts = [a for a in accounts if a.get("status") == "active"]
     browser_ready = getattr(orchestrator.browser_engine, "is_ready", False)
     step2_ok = len(active_accounts) > 0 or browser_ready
 
     # Step 3: IDE & Agent Integration
     try:
-        scan_res = scan_all()
+        scan_res = await asyncio.to_thread(scan_all)
         connected_ides = [v.get("name") for k, v in scan_res.items() if v.get("installed") and v.get("configured")]
         step3_ok = len(connected_ides) > 0
     except Exception as e:
@@ -1132,76 +1614,282 @@ async def api_get_onboarding_status():
         "steps": steps
     }
 
+def _detect_request_source(http_request: Optional[Request]) -> str:
+    """Infers caller source ('Web UI', 'IDE', 'MCP', or 'API') from request headers."""
+    if http_request is None:
+        return "API"
+    explicit = (http_request.headers.get("x-zca-source") or "").strip()
+    if explicit:
+        return explicit
+
+    origin_ref = f"{http_request.headers.get('origin', '')} {http_request.headers.get('referer', '')}".lower()
+    ua = (http_request.headers.get("user-agent") or "").lower()
+    ide_markers = (
+        "cursor",
+        "vscode",
+        "continue",
+        "aider",
+        "cline",
+        "antigravity",
+        "agy",
+        "jetbrains",
+        "copilot",
+        "openai/",
+        "anthropic/",
+    )
+    if any(m in ua for m in ide_markers):
+        return "IDE"
+    if ("127.0.0.1" in origin_ref or "localhost" in origin_ref) and ("mozilla" in ua or "applewebkit" in ua or "edg" in ua):
+        return "Web UI"
+    return "API"
+
+
+def _flatten_message_content(content: Any, tool_calls: Optional[Any] = None) -> str:
+    """Flattens OpenAI string / multipart content / tool_calls into readable prompt text."""
+    if isinstance(content, str):
+        base = content
+    elif isinstance(content, list):
+        parts: List[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("text"):
+                parts.append(str(item["text"]))
+        base = "\n".join(parts)
+    elif content is None:
+        base = ""
+    else:
+        base = str(content)
+
+    if tool_calls and not base:
+        try:
+            base = f"[tool_calls: {json.dumps(tool_calls, ensure_ascii=False)}]"
+        except Exception:
+            base = "[tool_calls]"
+    return base
+
+
+def _serialize_chat_messages(messages: List[Any]) -> List[Dict[str, Any]]:
+    """Preserves complete message dicts (role, content, name, tool_calls, tool_call_id) for downstream."""
+    raw_messages: List[Dict[str, Any]] = []
+    for m in messages:
+        if hasattr(m, "model_dump"):
+            d = m.model_dump(exclude_none=True)
+        elif hasattr(m, "dict"):
+            d = m.dict(exclude_none=True)
+        else:
+            d = dict(m)
+        if "content" not in d:
+            d["content"] = getattr(m, "content", None)
+        raw_messages.append(d)
+    return raw_messages
+
+
+def _dump_model_clean(model_obj: Any) -> Dict[str, Any]:
+    if hasattr(model_obj, "model_dump"):
+        return model_obj.model_dump(exclude_none=True)
+    return model_obj.dict(exclude_none=True)
+
+
 @app.post("/v1/chat/completions")
-async def create_chat_completion(request: ChatCompletionRequest):
+async def create_chat_completion(request: ChatCompletionRequest, http_request: Request):
     """
     Standard OpenAI-compatible Chat Completions endpoint.
     Routes queries across Local Ollama, Cloud API pools, and Web Sessions via Hybrid Orchestrator.
-    Logs metrics and calculated token cost savings into SQLite WAL.
-    Supports Model Attribution Badges and selective signature suppression.
+    Supports full message history, streaming SSE, tools / function calling, and ActivityTracker telemetry.
     """
+    import inspect
+
     if not request.messages:
         raise HTTPException(status_code=400, detail="messages field cannot be empty")
 
-    last_msg = request.messages[-1].content
-    full_prompt = "\n".join([f"{m.role.upper()}: {m.content}" for m in request.messages])
+    raw_messages = _serialize_chat_messages(request.messages)
+    last_msg = _flatten_message_content(request.messages[-1].content, getattr(request.messages[-1], "tool_calls", None))
+    full_prompt = "\n".join(
+        f"{str(m.role).upper()}: {_flatten_message_content(m.content, getattr(m, 'tool_calls', None))}"
+        for m in request.messages
+    )
+    prompt_to_send = last_msg if (len(request.messages) == 1 and str(request.messages[0].role).lower() == "user") else full_prompt
+
+    tools_payload = request.tools
+    if not tools_payload and request.functions:
+        tools_payload = [{"type": "function", "function": fn} for fn in request.functions]
+    eff_max_tokens = request.max_completion_tokens or request.max_tokens
 
     model_id = request.model or config.models.default
     req_id = f"chatcmpl-{uuid.uuid4().hex[:12]}"
+    source = _detect_request_source(http_request)
+    req_detail = f"tools={len(tools_payload)}" if tools_payload else None
 
-    # Determine signature injection & headers
-    inject_sig = should_inject_signature(request, config.ux.inject_model_signature)
+    # Record entry event in unified ActivityTracker
+    activity_tracker.log_event(
+        req_id=req_id,
+        status="started",
+        source=source,
+        action="chat.completions",
+        requested_model=model_id,
+        detail=req_detail,
+    )
+
+    # Determine signature injection & headers (strictly disabled when tools or tool_choice present)
+    inject_sig = should_inject_signature(request, config.ux.inject_model_signature) and request.tool_choice is None
     headers = get_response_headers(model_id, provider=engine.active_provider)
 
     if request.stream:
-        async def event_generator() -> AsyncGenerator[str, None]:
-            first_chunk = ChatCompletionStreamResponse(
-                id=req_id,
-                model=model_id,
-                choices=[StreamChoice(index=0, delta=DeltaMessage(role="assistant"))]
-            )
-            yield f"data: {json.dumps(first_chunk.dict(), ensure_ascii=False)}\n\n"
+        stream_kwargs: Dict[str, Any] = {
+            "req_id": req_id,
+            "inject_signature": inject_sig,
+            "messages": raw_messages,
+        }
+        try:
+            stream_params = inspect.signature(orchestrator.query_stream).parameters
+            if tools_payload and "tools" in stream_params:
+                stream_kwargs["tools"] = tools_payload
+            if request.tool_choice is not None and "tool_choice" in stream_params:
+                stream_kwargs["tool_choice"] = request.tool_choice
+            if eff_max_tokens and "max_tokens" in stream_params:
+                stream_kwargs["max_tokens"] = eff_max_tokens
+        except Exception:
+            pass
 
-            async for token in orchestrator.query_stream(
-                last_msg,
-                model_id,
-                req_id=req_id,
-                inject_signature=inject_sig
-            ):
-                chunk = ChatCompletionStreamResponse(
+        async def event_generator() -> AsyncGenerator[str, None]:
+            stream_t0 = time.time()
+            first_token_seen = False
+            saw_tool_calls = False
+            try:
+                first_chunk = ChatCompletionStreamResponse(
                     id=req_id,
                     model=model_id,
-                    choices=[StreamChoice(index=0, delta=DeltaMessage(content=token))]
+                    choices=[StreamChoice(index=0, delta=DeltaMessage(role="assistant"))]
                 )
-                yield f"data: {json.dumps(chunk.dict(), ensure_ascii=False)}\n\n"
+                yield f"data: {json.dumps(_dump_model_clean(first_chunk), ensure_ascii=False)}\n\n"
 
-            done_chunk = ChatCompletionStreamResponse(
-                id=req_id,
-                model=model_id,
-                choices=[StreamChoice(index=0, delta=DeltaMessage(), finish_reason="stop")]
-            )
-            yield f"data: {json.dumps(done_chunk.dict(), ensure_ascii=False)}\n\n"
-            yield "data: [DONE]\n\n"
+                async for token in orchestrator.query_stream(prompt_to_send, model_id, **stream_kwargs):
+                    is_tool_chunk = isinstance(token, dict) and "__zca_tool_calls__" in token
+                    if not first_token_seen and (token if is_tool_chunk else bool(token)):
+                        first_token_seen = True
+                        if activity_tracker.is_request_active(req_id):
+                            state_snap = activity_tracker.get_state()
+                            if state_snap.get("stage_status") != "streaming":
+                                activity_tracker.log_event(
+                                    req_id=req_id,
+                                    status="streaming",
+                                    source=source,
+                                    action="chat.completions",
+                                    requested_model=model_id,
+                                    detail=req_detail,
+                                )
+                    if is_tool_chunk:
+                        saw_tool_calls = True
+                        chunk = ChatCompletionStreamResponse(
+                            id=req_id,
+                            model=model_id,
+                            choices=[StreamChoice(index=0, delta=DeltaMessage(tool_calls=token["__zca_tool_calls__"]))]
+                        )
+                        yield f"data: {json.dumps(_dump_model_clean(chunk), ensure_ascii=False)}\n\n"
+                    elif token:
+                        chunk = ChatCompletionStreamResponse(
+                            id=req_id,
+                            model=model_id,
+                            choices=[StreamChoice(index=0, delta=DeltaMessage(content=str(token)))]
+                        )
+                        yield f"data: {json.dumps(_dump_model_clean(chunk), ensure_ascii=False)}\n\n"
+
+                done_chunk = ChatCompletionStreamResponse(
+                    id=req_id,
+                    model=model_id,
+                    choices=[StreamChoice(index=0, delta=DeltaMessage(), finish_reason="tool_calls" if saw_tool_calls else "stop")]
+                )
+                yield f"data: {json.dumps(_dump_model_clean(done_chunk), ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
+                if activity_tracker.is_request_active(req_id):
+                    activity_tracker.log_event(
+                        req_id=req_id,
+                        status="done",
+                        source=source,
+                        action="chat.completions",
+                        requested_model=model_id,
+                        duration_ms=max(1, int((time.time() - stream_t0) * 1000)),
+                    )
+            except Exception as exc:
+                if activity_tracker.is_request_active(req_id):
+                    activity_tracker.log_event(
+                        req_id=req_id,
+                        status="error",
+                        source=source,
+                        action="chat.completions",
+                        requested_model=model_id,
+                        error=str(exc),
+                    )
+                err_chunk = {
+                    "error": {
+                        "message": str(exc),
+                        "type": "orchestrator_stream_error",
+                        "code": 500,
+                    }
+                }
+                yield f"data: {json.dumps(err_chunk, ensure_ascii=False)}\n\n"
+                yield "data: [DONE]\n\n"
 
         return StreamingResponse(event_generator(), media_type="text/event-stream", headers=headers)
 
-    content = await orchestrator.query(
-        last_msg,
-        model_id,
-        req_id=req_id,
-        inject_signature=inject_sig
-    )
-    prompt_tokens = len(full_prompt) // 4
-    comp_tokens = len(content) // 4
+    query_kwargs: Dict[str, Any] = {
+        "req_id": req_id,
+        "inject_signature": inject_sig,
+        "messages": raw_messages,
+    }
+    try:
+        query_params = inspect.signature(orchestrator.query).parameters
+        if tools_payload and "tools" in query_params:
+            query_kwargs["tools"] = tools_payload
+        if request.tool_choice is not None and "tool_choice" in query_params:
+            query_kwargs["tool_choice"] = request.tool_choice
+        if eff_max_tokens and "max_tokens" in query_params:
+            query_kwargs["max_tokens"] = eff_max_tokens
+    except Exception:
+        pass
 
+    t0 = time.time()
+    try:
+        content = await orchestrator.query(prompt_to_send, model_id, **query_kwargs)
+    except Exception as exc:
+        if activity_tracker.is_request_active(req_id):
+            activity_tracker.log_event(
+                req_id=req_id,
+                status="error",
+                source=source,
+                action="chat.completions",
+                requested_model=model_id,
+                error=str(exc),
+            )
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    tool_calls = orchestrator.pop_tool_calls(req_id) if hasattr(orchestrator, "pop_tool_calls") else None
+    if activity_tracker.is_request_active(req_id):
+        activity_tracker.log_event(
+            req_id=req_id,
+            status="done",
+            source=source,
+            action="chat.completions",
+            requested_model=model_id,
+            duration_ms=max(1, int((time.time() - t0) * 1000)),
+        )
+    prompt_tokens = len(full_prompt) // 4
+    comp_tokens = len(content or "") // 4
+
+    resp_msg = ChoiceMessage(
+        role="assistant",
+        content=(content or None) if tool_calls else (content or ""),
+        tool_calls=tool_calls,
+    )
     resp_payload = ChatCompletionResponse(
         id=req_id,
         model=model_id,
         choices=[
             Choice(
                 index=0,
-                message=ChoiceMessage(role="assistant", content=content),
-                finish_reason="stop"
+                message=resp_msg,
+                finish_reason="tool_calls" if tool_calls else "stop"
             )
         ],
         usage=Usage(
@@ -1210,7 +1898,7 @@ async def create_chat_completion(request: ChatCompletionRequest):
             total_tokens=prompt_tokens + comp_tokens
         )
     )
-    payload_dict = resp_payload.model_dump() if hasattr(resp_payload, "model_dump") else resp_payload.dict()
+    payload_dict = _dump_model_clean(resp_payload)
     return JSONResponse(content=payload_dict, headers=headers)
 
 if __name__ == "__main__":

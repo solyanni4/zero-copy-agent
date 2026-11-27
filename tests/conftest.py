@@ -1,5 +1,22 @@
+import os
 import pytest
 from pathlib import Path
+
+
+@pytest.fixture(autouse=True, scope="session")
+def isolate_zca_data_dir(tmp_path_factory):
+    """Redirects ZCA_DATA_DIR to a temporary directory during pytest so production ~/.zero-copy-agent is never touched."""
+    prev = os.environ.get("ZCA_DATA_DIR")
+    sandbox = tmp_path_factory.mktemp("zca_test_data")
+    os.environ["ZCA_DATA_DIR"] = str(sandbox)
+    try:
+        yield sandbox
+    finally:
+        if prev is None:
+            os.environ.pop("ZCA_DATA_DIR", None)
+        else:
+            os.environ["ZCA_DATA_DIR"] = prev
+
 
 @pytest.fixture(autouse=True, scope="session")
 def protect_repo_configs():

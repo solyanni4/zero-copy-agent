@@ -1,8 +1,9 @@
 """
 Web Driver for Google Gemini Advanced (https://gemini.google.com/app).
 """
+import re
 import asyncio
-from typing import AsyncGenerator
+from typing import AsyncGenerator, Tuple
 from core.drivers.base import BaseDriver
 
 class GeminiDriver(BaseDriver):
@@ -84,7 +85,10 @@ class GeminiDriver(BaseDriver):
         if not input_elem:
             raise RuntimeError("Could not locate Gemini input area. Please ensure you are logged in.")
 
-        # 3. Enter prompt
+        # 3. Snapshot previous last response before submitting new prompt
+        prev_count, prev_text = await self._snapshot_response_state()
+
+        # Enter prompt
         try:
             await input_elem.click(force=True, timeout=2000)
         except Exception:
@@ -119,28 +123,40 @@ class GeminiDriver(BaseDriver):
             # Fallback to Enter key
             await self.page.keyboard.press("Enter")
 
-        # 5. Wait for generation
+        # 5. Wait for new generation
         await asyncio.sleep(2)
-        # Wait until generation finishes (stop button disappears or text stabilizes)
         max_wait = 60
         waited = 0
         last_text = ""
+        saw_generation_signal = False
         while waited < max_wait:
             await asyncio.sleep(1)
             waited += 1
 
-            # Check if stop button is present
             stop_btn = await self.page.query_selector(
                 'button[aria-label*="Stop"], button[aria-label*="Остановить"]'
             )
-            if not stop_btn and waited > 3:
-                # Text stabilization check
-                current_text = await self._extract_last_response()
-                if current_text and current_text == last_text:
+            if stop_btn:
+                saw_generation_signal = True
+                continue
+
+            cur_count, current_text = await self._snapshot_response_state()
+            is_new_response = (
+                bool(current_text)
+                and (
+                    cur_count > prev_count
+                    or current_text != prev_text
+                    or saw_generation_signal
+                )
+            )
+            if waited > 3 and is_new_response:
+                if current_text == last_text:
                     return current_text
                 last_text = current_text
 
-        return last_text or "[zero-copy-agent] Ответ от Gemini получен, но не удалось извлечь DOM разметку."
+        if not last_text:
+            raise TimeoutError(f"Превышен таймаут ожидания DOM-ответа от Gemini ({max_wait}s) или ответ пуст.")
+        raise TimeoutError(f"Ответ от Gemini не стабилизировался в течение {max_wait}s.")
 
     async def send_prompt_stream(self, prompt: str) -> AsyncGenerator[str, None]:
         full_response = await self.send_prompt(prompt)
@@ -149,7 +165,57 @@ class GeminiDriver(BaseDriver):
             yield chunk + (" " if i < len(chunks) - 1 else "")
             await asyncio.sleep(0.01)
 
-    async def _extract_last_response(self) -> str:
+    @staticmethod
+    def _clean_thoughts_text(raw: str) -> str:
+        """Strips serialized <model-thoughts> tags from extracted Gemini response text."""
+        cleaned = re.sub(r"<model-thoughts>[\s\S]*?</model-thoughts>", "", raw or "", flags=re.IGNORECASE)
+        cleaned = re.sub(r"</?model-thoughts>", "", cleaned, flags=re.IGNORECASE)
+        return cleaned.strip()
+
+    async def _extract_element_clean_text(self, elem) -> str:
+        """Extracts inner text of Gemini response element excluding <model-thoughts>, UI buttons, and chips while preserving paragraph breaks."""
+        try:
+            raw_clean = await elem.evaluate(
+                """(el) => {
+                    const target = el.querySelector('.markdown, message-content') || el;
+                    const clone = target.cloneNode(true);
+                    clone.querySelectorAll(
+                        'model-thoughts, .model-thoughts, [data-test-id*="thoughts"], .thoughts-container, ' +
+                        'button, [role="button"], .suggestion-chip, .quick-reply-chip, ' +
+                        '.response-footer, .message-actions, [data-testid*="action"], [data-testid*="feedback"]'
+                    ).forEach(n => n.remove());
+
+                    const walk = (node) => {
+                        if (!node) return '';
+                        if (node.nodeType === Node.TEXT_NODE) return node.nodeValue || '';
+                        if (node.nodeType !== Node.ELEMENT_NODE) return '';
+                        const tag = (node.tagName || '').toLowerCase();
+                        if (tag === 'br') return '\\n';
+                        if (tag === 'pre') return '\\n\\n' + (node.textContent || '').trimEnd() + '\\n\\n';
+                        let out = '';
+                        for (const ch of node.childNodes) out += walk(ch);
+                        if (['p','div','li','h1','h2','h3','h4','h5','h6','blockquote','section','article'].includes(tag)) {
+                            const t = out.trim();
+                            if (!t) return '';
+                            return tag === 'li' ? ('\\n- ' + t) : ('\\n\\n' + t + '\\n\\n');
+                        }
+                        return out;
+                    };
+                    const structured = walk(clone).replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
+                    return structured || clone.innerText || '';
+                }"""
+            )
+            if isinstance(raw_clean, str):
+                cleaned = self._clean_thoughts_text(raw_clean)
+                if cleaned:
+                    return cleaned
+        except Exception:
+            pass
+        text = await elem.inner_text()
+        return self._clean_thoughts_text(text)
+
+    async def _snapshot_response_state(self) -> Tuple[int, str]:
+        """Captures current response count and sanitized last response text before/during generation."""
         response_selectors = [
             '.model-response-text',
             'message-content',
@@ -159,7 +225,12 @@ class GeminiDriver(BaseDriver):
         for sel in response_selectors:
             elems = await self.page.query_selector_all(sel)
             if elems:
-                text = await elems[-1].inner_text()
-                if text and text.strip():
-                    return text.strip()
-        return ""
+                text = await self._extract_element_clean_text(elems[-1])
+                if text:
+                    return len(elems), text
+                return len(elems), ""
+        return 0, ""
+
+    async def _extract_last_response(self) -> str:
+        _, text = await self._snapshot_response_state()
+        return text

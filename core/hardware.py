@@ -5,9 +5,11 @@ VRAM, and evaluates Ollama / local runtime capabilities to recommend optimal mod
 """
 import os
 import sys
+import time
 import shutil
 import logging
 import platform
+import threading
 import subprocess
 from dataclasses import dataclass, field, asdict
 from typing import Dict, Any, List, Optional
@@ -168,8 +170,28 @@ def _detect_windows_gpu() -> tuple[str, str, float]:
     return "CPU-only (Интегрированная графика)", "cpu", 0.0
 
 
-def check_ollama_status() -> tuple[bool, List[str]]:
-    """Checks if local Ollama daemon is reachable and lists its installed models."""
+_HARDWARE_LOCK = threading.Lock()
+_OLLAMA_CACHE_TTL_SECONDS = 10.0
+_HARDWARE_PROFILE_TTL_SECONDS = 12.0
+_cached_ollama_status: Optional[tuple[float, bool, List[str]]] = None
+_cached_profile_entry: Optional[tuple[float, HardwareProfile]] = None
+
+
+def check_ollama_status(force_refresh: bool = False) -> tuple[bool, List[str]]:
+    """Checks if local Ollama daemon is reachable and lists its installed models (10s TTL cache)."""
+    global _cached_ollama_status
+    now = time.monotonic()
+    with _HARDWARE_LOCK:
+        if (
+            not force_refresh
+            and _cached_ollama_status is not None
+            and (now - _cached_ollama_status[0]) < _OLLAMA_CACHE_TTL_SECONDS
+        ):
+            _, cached_online, cached_models = _cached_ollama_status
+            return cached_online, list(cached_models)
+
+    online = False
+    models: List[str] = []
     try:
         import urllib.request
         import json
@@ -180,10 +202,13 @@ def check_ollama_status() -> tuple[bool, List[str]]:
             if response.status == 200:
                 data = json.loads(response.read().decode("utf-8"))
                 models = [m.get("name") for m in data.get("models", []) if m.get("name")]
-                return True, models
+                online = True
     except Exception:
         pass
-    return False, []
+
+    with _HARDWARE_LOCK:
+        _cached_ollama_status = (time.monotonic(), online, list(models))
+    return online, models
 
 
 def generate_model_recommendations(vram_gb: float, ram_gb: float, gpu_vendor: str) -> tuple[str, List[Dict[str, Any]]]:
@@ -278,17 +303,32 @@ def generate_model_recommendations(vram_gb: float, ram_gb: float, gpu_vendor: st
 
 
 def get_hardware_profile(force_refresh: bool = False) -> HardwareProfile:
-    """Collects full host hardware profile and model sizing suggestions with caching."""
-    global _cached_static_specs
-    if _cached_static_specs is None or force_refresh:
+    """Collects full host hardware profile and model sizing suggestions with TTL caching."""
+    global _cached_static_specs, _cached_profile_entry
+    now = time.monotonic()
+    with _HARDWARE_LOCK:
+        if (
+            not force_refresh
+            and _cached_profile_entry is not None
+            and (now - _cached_profile_entry[0]) < _HARDWARE_PROFILE_TTL_SECONDS
+        ):
+            _, cached_prof = _cached_profile_entry
+            return HardwareProfile(**asdict(cached_prof))
+
+    with _HARDWARE_LOCK:
+        static_specs = _cached_static_specs
+
+    if static_specs is None or force_refresh:
         gpu_name, gpu_vendor, vram_gb = _detect_windows_gpu() if sys.platform == "win32" else ("CPU-only", "cpu", 0.0)
         ram_gb = _detect_system_ram_gb()
         cpu_name, cpu_cores = _detect_cpu_info()
-        _cached_static_specs = (gpu_name, gpu_vendor, vram_gb, ram_gb, cpu_name, cpu_cores)
+        static_specs = (gpu_name, gpu_vendor, vram_gb, ram_gb, cpu_name, cpu_cores)
+        with _HARDWARE_LOCK:
+            _cached_static_specs = static_specs
     else:
-        gpu_name, gpu_vendor, vram_gb, ram_gb, cpu_name, cpu_cores = _cached_static_specs
+        gpu_name, gpu_vendor, vram_gb, ram_gb, cpu_name, cpu_cores = static_specs
 
-    ollama_online, ollama_models = check_ollama_status()
+    ollama_online, ollama_models = check_ollama_status(force_refresh=force_refresh)
     tier, recs = generate_model_recommendations(vram_gb, ram_gb, gpu_vendor)
 
     # Clean display footer string for UI
@@ -298,7 +338,7 @@ def get_hardware_profile(force_refresh: bool = False) -> HardwareProfile:
     else:
         display_footer = f"{gpu_name} ({ram_gb} ГБ RAM) · {runtime_str}"
 
-    return HardwareProfile(
+    profile = HardwareProfile(
         gpu_name=gpu_name,
         gpu_vendor=gpu_vendor,
         vram_gb=vram_gb,
@@ -311,3 +351,6 @@ def get_hardware_profile(force_refresh: bool = False) -> HardwareProfile:
         recommended_tier=tier,
         recommended_models=recs
     )
+    with _HARDWARE_LOCK:
+        _cached_profile_entry = (time.monotonic(), profile)
+    return HardwareProfile(**asdict(profile))

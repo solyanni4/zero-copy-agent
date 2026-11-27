@@ -160,7 +160,9 @@ class QwenDriver(BaseDriver):
                     return current_text
                 last_text = current_text
 
-        return last_text or "[zero-copy-agent] Ответ от Qwen получен, но не удалось извлечь DOM разметку."
+        if not last_text:
+            raise TimeoutError(f"Превышен таймаут ожидания DOM-ответа от Qwen ({max_wait}s) или ответ пуст.")
+        raise TimeoutError(f"Ответ от Qwen не стабилизировался в течение {max_wait}s.")
 
     async def send_prompt_stream(self, prompt: str) -> AsyncGenerator[str, None]:
         full_response = await self.send_prompt(prompt)

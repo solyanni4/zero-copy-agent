@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "zero-copy-agent Browser Bridge",
+  "version": "1.2.0",
+  "description": "Cross-browser Bridge for zero-copy-agent (Chrome, Edge, Yandex, Brave, Vivaldi, Opera).",
+  "permissions": [
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "http://127.0.0.1:8000/*",
+    "http://localhost:8000/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://gemini.google.com/*"],
+      "js": ["content_gemini.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

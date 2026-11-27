@@ -113,7 +113,10 @@ class ModelRegistry:
                 sub_cfg, _ = config_healer.load_or_create()
                 active_web_accs = [
                     a for a in sub_cfg.accounts
-                    if a.auth_type == "browser_session" and a.status == "active"
+                    if a.status == "active" and (
+                        a.auth_type == "browser_session"
+                        or ((a.auth_type == "gemini_web_cookies" or a.protocol == "gemini_web_cookies") and getattr(a, "secure_1psid", None))
+                    )
                 ]
 
                 collected_models = set()
@@ -157,36 +160,62 @@ class ModelRegistry:
             available_models=browser_models
         )
 
-        # 3. Quota Mesh (Cloud API Keys)
+        # 3. Quota Mesh (Cloud API Keys & Web Pools)
         mesh_connected = False
         mesh_models: List[str] = []
         mesh_status = "No Accounts"
         if mesh:
             try:
-                if hasattr(mesh, "get_active_accounts"):
-                    active_accs = mesh.get_active_accounts()
-                else:
-                    accounts = getattr(mesh, "accounts", [])
-                    active_accs = [a for a in accounts if getattr(a, "is_active", True)]
+                active_accs = mesh.get_active_accounts()
 
                 if len(active_accs) > 0:
                     mesh_connected = True
                     mesh_status = f"{len(active_accs)} active API accounts"
-                    from core.healer import DEFAULT_PROVIDER_MODELS
+                    from core.healer import DEFAULT_PROVIDER_MODELS, config_healer
+                    from core.providers import (
+                        PRIORITY_GEMINI_MODELS,
+                        is_google_provider_context,
+                        normalize_google_model_id,
+                        is_relevant_google_model,
+                    )
                     for a in active_accs:
-                        prov = (a.get("provider") if isinstance(a, dict) else getattr(a, "provider", "")).lower()
-                        if prov in ("openai", "chatgpt"):
+                        prov = str(a.get("provider", "")).lower()
+                        acc_models = list(a.get("models", []) or [])
+                        if acc_models:
+                            if is_google_provider_context(provider=prov):
+                                acc_models = [
+                                    normalize_google_model_id(mid)
+                                    for mid in acc_models
+                                    if is_relevant_google_model(mid)
+                                ]
+                            mesh_models.extend(acc_models)
+                        elif prov in ("openai", "chatgpt"):
                             mesh_models.extend(["gpt-4o", "gpt-4o-mini", "o1", "o3-mini"])
                         elif prov == "anthropic":
                             mesh_models.extend(["claude-3-7-sonnet", "claude-3-5-sonnet", "claude-3-haiku"])
-                        elif prov == "gemini":
-                            mesh_models.extend(["gemini-2.5-flash", "gemini-2.5-pro"])
+                        elif prov in ("gemini", "google"):
+                            mesh_models.extend(PRIORITY_GEMINI_MODELS)
                         elif prov in DEFAULT_PROVIDER_MODELS:
                             mesh_models.extend(DEFAULT_PROVIDER_MODELS[prov])
-                        elif isinstance(a, dict):
-                            mesh_models.extend(a.get("models", []))
-                        else:
-                            mesh_models.extend(getattr(a, "supported_models", []))
+                    try:
+                        sub_cfg, _ = config_healer.load_or_create()
+                        for sub_acc in sub_cfg.accounts:
+                            if sub_acc.status == "active" and sub_acc.auth_type == "api_key" and sub_acc.api_key:
+                                is_g_acc = is_google_provider_context(
+                                    getattr(sub_acc, "protocol", None),
+                                    sub_acc.provider,
+                                    getattr(sub_acc, "base_url", None),
+                                )
+                                for m in sub_acc.models:
+                                    if getattr(m, "status", "active") == "active":
+                                        mid = str(m.id or "").strip()
+                                        if is_g_acc or mid.lower().startswith("models/"):
+                                            mid = normalize_google_model_id(mid)
+                                            if not is_relevant_google_model(mid):
+                                                continue
+                                        mesh_models.append(mid)
+                    except Exception as sub_err:
+                        logger.warning(f"[Registry] Failed to inspect subscriptions for mesh models: {sub_err}")
             except Exception as e:
                 logger.debug(f"[Registry] Mesh check error: {e}")
                 mesh_status = f"Error: {e}"
@@ -242,28 +271,61 @@ class ModelRegistry:
                     "description": f"Local Ollama weights: {m}"
                 })
 
-        # 2. Browser session models & Catalog definitions
+        # 2. Browser session models, API account models & Catalog definitions
         browser_h = health.get("browser")
         active_browser_models = set(browser_h.available_models) if (browser_h and browser_h.connected) else set()
 
         # Check active accounts with valid API keys or active browser sessions from subscriptions.yaml
         sub_account_models: Set[str] = set()
+        custom_account_items: List[Dict[str, Any]] = []
         try:
             from core.healer import config_healer
+            from core.providers import (
+                is_google_provider_context,
+                normalize_google_model_id,
+                is_relevant_google_model,
+            )
             sub_cfg, _ = config_healer.load_or_create()
             for acc in sub_cfg.accounts:
-                if acc.status == "active":
-                    if (acc.api_key and acc.api_key.strip()) or acc.auth_type == "browser_session":
-                        for m in acc.models:
-                            if m.status == "active":
-                                sub_account_models.add(m.id)
+                has_creds = bool(acc.api_key and acc.api_key.strip()) or acc.auth_type in ("browser_session", "local")
+                acc_active = (acc.status == "active") and has_creds
+                is_google_acc = is_google_provider_context(
+                    getattr(acc, "protocol", None),
+                    acc.provider,
+                    getattr(acc, "base_url", None),
+                )
+                for m in acc.models:
+                    mid = str(m.id or "").strip()
+                    if not mid:
+                        continue
+                    if is_google_acc or mid.lower().startswith("models/"):
+                        mid = normalize_google_model_id(mid)
+                        if not is_relevant_google_model(mid):
+                            continue
+                    m_active = acc_active and (getattr(m, "status", "active") == "active")
+                    if m_active:
+                        sub_account_models.add(mid)
+                    if acc.provider == "ollama":
+                        continue
+                    proto_label = getattr(acc, "protocol", None) or acc.auth_type
+                    custom_account_items.append({
+                        "id": mid,
+                        "provider": acc.provider,
+                        "connected": m_active,
+                        "description": f"{acc.alias or acc.provider} ({proto_label}): {mid}"
+                    })
         except Exception:
             pass
 
         known_browser_catalog = [
-            ("gemini-advanced", "gemini"),
+            ("gemini-4-hydrogen", "gemini"),
             ("gemini-4-neon", "gemini"),
+            ("gemini-4-argon", "gemini"),
+            ("gemini-4-carbon", "gemini"),
+            ("gemini-3.8-flash", "gemini"),
+            ("gemini-2.5-pro", "gemini"),
             ("gemini-2.5-flash", "gemini"),
+            ("gemini-advanced", "gemini"),
             ("gpt-4o", "chatgpt"),
             ("gpt-4o-mini", "chatgpt"),
             ("chatgpt-plus", "chatgpt"),
@@ -271,7 +333,20 @@ class ModelRegistry:
             ("claude-pro", "claude"),
         ]
 
+        # Connected custom/API/session models first (preserving user-configured provider metadata)
+        seen_custom: Set[str] = set()
+        for item in custom_account_items:
+            mid = item["id"]
+            if item["connected"] or mid not in {k[0] for k in known_browser_catalog}:
+                if mid not in seen_custom:
+                    seen_custom.add(mid)
+                    if item["connected"]:
+                        active_ids.add(mid)
+                    all_catalog.append(item)
+
         for mid, prov in known_browser_catalog:
+            if mid in seen_custom:
+                continue
             is_conn = (mid in active_browser_models) or (mid in sub_account_models)
             if is_conn:
                 active_ids.add(mid)
@@ -333,6 +408,13 @@ class ModelRegistry:
                 continue
             seen_ids.add(mid)
 
+            is_zero_hidden = bool(
+                mesh
+                and hasattr(mesh, "is_model_zero_quota_everywhere")
+                and mid != "mock-test"
+                and mesh.is_model_zero_quota_everywhere(mid)
+            )
+
             card = ModelCard(
                 id=mid,
                 object="model",
@@ -341,7 +423,7 @@ class ModelRegistry:
             )
 
             all_cards.append(card)
-            if item.get("connected", False) or mid in active_ids:
+            if not is_zero_hidden and (item.get("connected", False) or mid in active_ids):
                 active_cards.append(card)
 
         self._cached_active_cards = active_cards

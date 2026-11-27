@@ -99,6 +99,7 @@ def build():
         "--hidden-import=core.drivers.qwen",
         "--hidden-import=core.drivers.grok",
         "--hidden-import=core.mesh",
+        "--hidden-import=core.activity_tracker",
         "--hidden-import=core.orchestrator",
         "--hidden-import=sqlite3",
         "--hidden-import=pystray",

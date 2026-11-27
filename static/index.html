@@ -5,869 +5,1131 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>zero-copy-agent · v1.2.0</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-  <!-- Typography: Inter for UI, JetBrains Mono for metrics, IDs, and code -->
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
-  <!-- Tailwind CSS -->
-  <script src="https://cdn.tailwindcss.com"></script>
-  <!-- Lucide Icons -->
-  <script src="https://unpkg.com/lucide@latest"></script>
-  <script>
-    tailwind.config = {
-      theme: {
-        extend: {
-          fontFamily: {
-            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
-            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
-          },
-          colors: {
-            surface: '#FFFFFF',
-            panel: '#F6F7F9',
-            hairline: '#E2E5E9',
-            ink: '#181A1C',
-            muted: '#57606A',
-            cobalt: '#0B66C3',
-            emerald: '#0F7A3F',
-            amber: '#B45309',
-            crimson: '#C81E1E',
-          },
-          borderRadius: {
-            DEFAULT: '4px',
-            sm: '3px',
-            md: '6px',
-          }
-        }
-      }
-    };
-  </script>
   <link rel="stylesheet" href="/static/styles.css" />
 </head>
-<body class="h-screen w-screen overflow-hidden flex bg-surface text-ink select-none">
-
-  <!-- Mobile Sidebar Backdrop -->
-  <div id="sidebar-backdrop" class="fixed inset-0 bg-black/25 z-30 hidden lg:hidden" onclick="toggleMobileSidebar(false)"></div>
-
-  <!-- ====================================================================== -->
-  <!-- LEFT SIDEBAR (220px fixed on desktop, collapsible drawer on mobile)    -->
-  <!-- ====================================================================== -->
-  <aside id="sidebar" class="fixed lg:static inset-y-0 left-0 z-40 w-[220px] shrink-0 bg-panel border-r border-hairline flex flex-col transform -translate-x-full lg:translate-x-0 transition-transform duration-150">
-    <!-- Sidebar Header -->
-    <div class="h-12 px-3 border-b border-hairline flex items-center justify-between shrink-0">
-      <div class="flex items-center gap-2 min-w-0">
-        <i data-lucide="cpu" class="w-4 h-4 text-cobalt shrink-0"></i>
-        <span class="font-semibold text-[13px] text-ink truncate">zero-copy-agent</span>
+<body>
+  <div class="app-shell">
+    <!-- ====================================================================
+         ZONE 1: TOP HEADER (52px)
+         ==================================================================== -->
+    <header class="app-header">
+      <div class="header-left">
+        <div class="brand-logo" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="5" cy="12" r="2.5"></circle>
+            <circle cx="19" cy="6" r="2.5"></circle>
+            <circle cx="19" cy="18" r="2.5"></circle>
+            <path d="M7.5 11.2 16.5 7"></path>
+            <path d="M7.5 12.8 16.5 17"></path>
+          </svg>
+        </div>
+        <span class="brand-name">zero-copy-agent</span>
+        <span class="version-badge" id="app-version-badge">v1.2.0</span>
       </div>
-      <span class="font-mono text-[11px] text-muted bg-surface border border-hairline px-1.5 py-0.5 rounded shrink-0">v1.2.0</span>
-    </div>
 
-    <!-- Primary Navigation -->
-    <nav class="flex-1 py-2 px-2 space-y-0.5 overflow-y-auto" aria-label="Навигация">
-      <button data-view="orchestrator" onclick="switchView('orchestrator')" class="nav-item w-full h-8 px-2.5 rounded flex items-center gap-2.5 text-[13px] font-medium text-ink bg-surface border border-hairline">
-        <i data-lucide="git-branch" class="w-4 h-4 text-cobalt shrink-0"></i>
-        <span class="truncate">Оркестратор</span>
-      </button>
-      <button data-view="models" onclick="switchView('models')" class="nav-item w-full h-8 px-2.5 rounded flex items-center gap-2.5 text-[13px] font-medium text-muted hover:text-ink hover:bg-surface/70 border border-transparent">
-        <i data-lucide="layers" class="w-4 h-4 shrink-0"></i>
-        <span class="truncate">Модели и пул</span>
-      </button>
-      <button data-view="dlp" onclick="switchView('dlp')" class="nav-item w-full h-8 px-2.5 rounded flex items-center gap-2.5 text-[13px] font-medium text-muted hover:text-ink hover:bg-surface/70 border border-transparent">
-        <i data-lucide="shield-check" class="w-4 h-4 shrink-0"></i>
-        <span class="truncate">DLP и IP-Щит</span>
-      </button>
-      <button data-view="ide" onclick="switchView('ide')" class="nav-item w-full h-8 px-2.5 rounded flex items-center gap-2.5 text-[13px] font-medium text-muted hover:text-ink hover:bg-surface/70 border border-transparent">
-        <i data-lucide="terminal-square" class="w-4 h-4 shrink-0"></i>
-        <span class="truncate">Интеграции IDE</span>
-      </button>
-      <button data-view="manual" onclick="switchView('manual')" class="nav-item w-full h-8 px-2.5 rounded flex items-center gap-2.5 text-[13px] font-medium text-muted hover:text-ink hover:bg-surface/70 border border-transparent">
-        <i data-lucide="book-open" class="w-4 h-4 shrink-0"></i>
-        <span class="truncate">Руководство</span>
-      </button>
+      <div class="header-center">
+        <div class="segmented" role="radiogroup" aria-label="Режим маршрутизации">
+          <button type="button" data-mode="auto" onclick="setMode('auto')" class="mode-btn active">Авто</button>
+          <button type="button" data-mode="cascade" onclick="setMode('cascade')" class="mode-btn">Каскад</button>
+          <button type="button" data-mode="manual" onclick="setMode('manual')" class="mode-btn">Ручной</button>
+        </div>
 
-      <div class="pt-3 px-1 border-t border-hairline/60">
-        <button onclick="openUninstallModal()" class="w-full h-7 px-2 rounded flex items-center justify-center gap-1.5 text-[11px] font-medium text-crimson hover:bg-crimson/10 border border-crimson/30 transition-colors">
-          <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
-          <span>Удалить ПО с ПК</span>
+        <button type="button" id="btn-stop-req" onclick="stopExecution()" class="btn btn-stop" disabled title="Остановить текущую генерацию">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"></rect></svg>
+          <span>Стоп</span>
         </button>
       </div>
-    </nav>
 
-    <!-- Compact Footer Telemetry -->
-    <div class="border-t border-hairline px-3 py-2.5 bg-panel shrink-0 space-y-1.5">
-      <div class="flex items-center justify-between gap-2">
-        <div class="flex items-center gap-1.5 min-w-0">
-          <span class="w-2 h-2 rounded-full bg-emerald shrink-0"></span>
-          <span class="font-mono text-[11px] text-ink truncate" id="footer-endpoint-text">127.0.0.1:8000</span>
+      <div class="header-right">
+        <div id="header-conn-pill" class="status-pill connected">
+          <span class="dot" id="header-conn-dot"></span>
+          <span id="header-conn-text">Connected</span>
         </div>
-        <button id="btn-check-updates" onclick="checkUpdates()" class="icon-btn tip tip-left" data-tip="Проверить обновления" title="Проверить обновления" aria-label="Проверить обновления">
-          <i data-lucide="refresh-cw" class="w-3.5 h-3.5"></i>
-        </button>
-      </div>
-      <div class="flex items-center gap-1.5 text-[11px] text-muted font-mono" id="footer-hardware-wrap" title="Нажмите, чтобы увидеть детали оборудования и рекомендации моделей" onclick="switchView('manual')">
-        <i data-lucide="hard-drive" class="w-3 h-3 shrink-0"></i>
-        <span class="truncate cursor-pointer hover:text-ink" id="footer-ollama-status">Определение оборудования...</span>
-      </div>
-      <div id="update-status-line" class="hidden text-[11px] font-mono text-emerald truncate pt-0.5 border-t border-hairline"></div>
-    </div>
-  </aside>
-
-  <!-- ====================================================================== -->
-  <!-- MAIN APPLICATION SHELL                                                 -->
-  <!-- ====================================================================== -->
-  <div class="flex-1 flex flex-col min-w-0 h-full bg-surface">
-
-    <!-- TOP OPERATIONAL TOOLBAR (48px) -->
-    <header class="min-h-[48px] px-3 py-1.5 border-b border-hairline bg-surface flex flex-wrap items-center justify-between gap-2 shrink-0">
-      <!-- Left Group: Mobile Menu + Mode Segmented Control + Connected Model Selector -->
-      <div class="flex flex-wrap items-center gap-2 min-w-0">
-        <button onclick="toggleMobileSidebar(true)" class="icon-btn lg:hidden" title="Меню" aria-label="Меню">
-          <i data-lucide="menu" class="w-4 h-4"></i>
-        </button>
-
-        <!-- Segmented Control for Mode -->
-        <div class="inline-flex items-center bg-panel border border-hairline rounded p-0.5 shrink-0" role="radiogroup" aria-label="Режим маршрутизации">
-          <button data-mode="auto" onclick="setMode('auto')" class="mode-btn h-6 px-2.5 rounded-[3px] text-[12px] font-medium bg-surface text-ink border border-hairline whitespace-nowrap">Авто-Архитектор</button>
-          <button data-mode="cascade" onclick="setMode('cascade')" class="mode-btn h-6 px-2.5 rounded-[3px] text-[12px] font-medium text-muted border border-transparent hover:text-ink whitespace-nowrap">Каскад</button>
-          <button data-mode="manual" onclick="setMode('manual')" class="mode-btn h-6 px-2.5 rounded-[3px] text-[12px] font-medium text-muted border border-transparent hover:text-ink whitespace-nowrap">Ручной</button>
+        <div class="status-pill live-api">API Live</div>
+        <div id="live-activity-pill" class="status-pill model-pill" title="Текущее состояние шлюза">
+          <span id="live-activity-dot" class="dot idle"></span>
+          <span id="live-activity-text">IDLE</span>
         </div>
 
-        <!-- Connected-Only Model Dropdown -->
-        <div class="relative flex items-center">
-          <select id="global-model-select" onchange="onGlobalModelChange()" aria-label="Активная модель" class="h-7 pl-2.5 pr-7 text-[12px] font-mono text-ink bg-surface border border-hairline rounded focus:outline-none focus:border-cobalt max-w-[210px] truncate appearance-none cursor-pointer">
-            <option value="" disabled selected>— Загрузка моделей... —</option>
-          </select>
-          <i data-lucide="chevron-down" class="w-3.5 h-3.5 text-muted pointer-events-none absolute right-2"></i>
-        </div>
-      </div>
-
-      <!-- Right Group: Toggles + Rework Stepper + Action Icons -->
-      <div class="flex flex-wrap items-center gap-3">
-        <!-- Binary Toggles -->
-        <div class="flex items-center gap-3 border-r border-hairline pr-3">
-          <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] font-medium text-ink">
-            <input id="toggle-dlp" type="checkbox" checked onchange="syncGlobalFlags()" class="sr-only" />
-            <span class="toggle-track toggle-emerald"><span class="toggle-thumb"></span></span>
-            <span>DLP</span>
-          </label>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] font-medium text-ink">
-            <input id="toggle-ir" type="checkbox" checked onchange="syncGlobalFlags()" class="sr-only" />
-            <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            <span>BPE-IR</span>
-          </label>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] font-medium text-ink">
-            <input id="toggle-airgap" type="checkbox" onchange="syncGlobalFlags('toolbar')" class="sr-only" />
-            <span class="toggle-track toggle-crimson"><span class="toggle-thumb"></span></span>
-            <span>Air-Gap</span>
-          </label>
-        </div>
-
-        <!-- Numeric Stepper: Max Rework -->
-        <div class="flex items-center gap-1.5 border-r border-hairline pr-3">
-          <span class="text-[12px] text-muted whitespace-nowrap">Макс. реворк</span>
-          <div class="inline-flex items-center border border-hairline rounded bg-surface h-7">
-            <button onclick="stepRework(-1)" class="w-6 h-full flex items-center justify-center text-muted hover:text-ink hover:bg-panel border-r border-hairline" aria-label="Уменьшить">
-              <i data-lucide="minus" class="w-3 h-3"></i>
-            </button>
-            <span id="rework-val" class="w-6 text-center font-mono text-[12px] font-medium text-ink">2</span>
-            <button onclick="stepRework(1)" class="w-6 h-full flex items-center justify-center text-muted hover:text-ink hover:bg-panel border-l border-hairline" aria-label="Увеличить">
-              <i data-lucide="plus" class="w-3 h-3"></i>
-            </button>
-          </div>
-        </div>
-
-        <!-- Icon-only Actions -->
-        <div class="flex items-center gap-1.5">
-          <button id="btn-breakpoint" onclick="toggleBreakpoint()" class="icon-btn tip tip-bottom" data-tip="Точка останова" title="Точка останова" aria-label="Точка останова">
-            <i data-lucide="pause" class="w-3.5 h-3.5"></i>
+        <div class="window-controls">
+          <button type="button" onclick="minimizeAppWindow()" class="icon-btn" title="Свернуть в трей" aria-label="Свернуть в трей">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
           </button>
-          <button onclick="clearSession()" class="icon-btn tip tip-bottom tip-left" data-tip="Очистить сессию" title="Очистить сессию" aria-label="Очистить сессию">
-            <i data-lucide="trash-2" class="w-3.5 h-3.5"></i>
+          <button type="button" onclick="quitAppWindow()" class="icon-btn" title="Закрыть приложение" aria-label="Закрыть приложение">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
           </button>
         </div>
       </div>
     </header>
 
     <!-- Inline Status Notification Bar -->
-    <div id="status-banner" class="hidden px-3 py-1.5 bg-panel border-b border-hairline text-[12px] flex items-center justify-between gap-2 shrink-0">
-      <div class="flex items-center gap-2 min-w-0">
-        <i id="status-banner-icon" data-lucide="info" class="w-3.5 h-3.5 text-cobalt shrink-0"></i>
-        <span id="status-banner-text" class="truncate font-mono text-[12px]"></span>
+    <div id="status-banner" class="status-banner hidden">
+      <div class="status-banner-inner">
+        <span id="status-banner-text"></span>
       </div>
-      <button onclick="hideBanner()" class="text-muted hover:text-ink shrink-0" aria-label="Закрыть">
-        <i data-lucide="x" class="w-3.5 h-3.5"></i>
+      <button type="button" onclick="hideBanner()" class="icon-btn" style="width:22px;height:22px;" aria-label="Закрыть">
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6 6 18M6 6l12 12"/></svg>
       </button>
     </div>
 
-    <!-- ==================================================================== -->
-    <!-- VIEW 1: ОРКЕСТРАТОР (Split Workbench: Stream + 340px Inspector)       -->
-    <!-- ==================================================================== -->
-    <main id="view-orchestrator" class="view-pane flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
-      <!-- Main Cognitive Trace Stream -->
-      <section class="flex-1 flex flex-col min-w-0 min-h-0">
-        <!-- Stream Feed -->
-        <div id="trace-stream" class="flex-1 overflow-y-auto divide-y divide-hairline select-text">
-          <!-- Populated dynamically via JS -->
+    <!-- ====================================================================
+         MAIN WORKSPACE (SIDEBAR + CENTER + RIGHT PANEL)
+         ==================================================================== -->
+    <div class="workspace">
+      <!-- ZONE 2: LEFT SIDEBAR (220px) -->
+      <aside class="sidebar" id="sidebar">
+        <div>
+          <div class="nav-group-label">Навигация</div>
+          <nav class="nav-list" id="sidebarNav" aria-label="Навигация">
+            <button type="button" class="nav-item active" data-view="orchestrator" onclick="switchView('orchestrator')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 11 15.5 7.2M8.5 13l7 3.8"/></svg>
+              <span>Оркестратор</span>
+            </button>
+            <button type="button" class="nav-item" data-view="models" onclick="switchView('models')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
+              <span>Модели и пул</span>
+              <span class="nav-badge" id="nav-models-count">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="solutions" onclick="switchView('solutions')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+              <span>База решений</span>
+            </button>
+            <button type="button" class="nav-item" data-view="dlp" onclick="switchView('dlp')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>
+              <span>DLP и IP-Щит</span>
+            </button>
+            <button type="button" class="nav-item" data-view="ide" onclick="switchView('ide')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+              <span>Интеграции IDE</span>
+            </button>
+            <button type="button" class="nav-item" data-view="logs" onclick="switchView('logs')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
+              <span>Логи</span>
+              <span class="nav-badge" id="nav-logs-count">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="manual" onclick="switchView('manual')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+              <span>Руководство</span>
+            </button>
+            <button type="button" class="nav-item" data-view="admin" onclick="switchView('admin')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9"/></svg>
+              <span>Администрирование</span>
+            </button>
+          </nav>
         </div>
+      </aside>
 
-        <!-- Breakpoint Resume Bar -->
-        <div id="breakpoint-bar" class="hidden px-4 py-2 bg-[#FFFBEB] border-t border-amber/40 flex items-center justify-between gap-2 shrink-0">
-          <div class="flex items-center gap-2 text-[12px] text-amber font-medium">
-            <i data-lucide="pause-circle" class="w-4 h-4 shrink-0"></i>
+      <!-- ZONE 3: CENTER AREA -->
+      <main class="center-area">
+        <!-- ================================================================
+             TAB 1: ORCHESTRATOR (WORKFLOW CANVAS + COMPOSER + TELEMETRY)
+             ================================================================ -->
+        <section id="view-orchestrator" class="tab-view active">
+          <div class="canvas-wrapper">
+            <div class="canvas-toolbar">
+              <div class="canvas-title-group">
+                <span class="canvas-title">Workflow Canvas</span>
+                <span class="canvas-subtitle">Клик по целевому узлу справа переключает активный канал</span>
+              </div>
+              <div class="canvas-controls">
+                <div class="channel-pill">
+                  <span class="dot-sm"></span>
+                  <span>Канал: <strong id="canvas-channel-label">—</strong></span>
+                </div>
+                <button type="button" id="btn-reset-canvas" onclick="drawConnections()" class="btn btn-ghost btn-sm">Сброс</button>
+              </div>
+            </div>
+
+            <div class="canvas-stage" id="canvas-stage">
+              <svg class="graph-svg-layer" id="graph-svg"></svg>
+
+              <div class="graph-columns">
+                <!-- Col 1: Input -->
+                <div class="graph-col">
+                  <div class="wf-node" id="node-input">
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon blue">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                        </div>
+                        <span class="node-title">IDE / MCP / API</span>
+                      </div>
+                    </div>
+                    <div class="node-sub" id="node-input-sub">127.0.0.1:8000/v1 &amp; /mcp</div>
+                    <div class="node-tags">
+                      <span class="mini-badge blue">Full History</span>
+                      <span class="mini-badge">SSE / Tools</span>
+                    </div>
+                    <div class="port port-right" id="port-input-out"></div>
+                  </div>
+                </div>
+
+                <!-- Col 2: Privacy Filter -->
+                <div class="graph-col">
+                  <div class="wf-node indigo-active" id="node-dlp">
+                    <div class="port port-left" id="port-dlp-in"></div>
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon indigo">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 3 5 6v6c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3z"/></svg>
+                        </div>
+                        <span class="node-title">Privacy Filter</span>
+                      </div>
+                    </div>
+                    <div class="node-sub">DLP &amp; BPE-IR</div>
+                    <div class="node-tags" id="dlp-node-badges">
+                      <span class="mini-badge indigo">DLP: ON</span>
+                      <span class="mini-badge indigo">BPE-IR: ON</span>
+                    </div>
+                    <div class="port port-right" id="port-dlp-out"></div>
+                  </div>
+                </div>
+
+                <!-- Col 3: ZCA Router -->
+                <div class="graph-col">
+                  <div class="wf-node" id="node-router">
+                    <div class="port port-left" id="port-router-in"></div>
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon slate">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9"/></svg>
+                        </div>
+                        <span class="node-title">ZCA Router</span>
+                      </div>
+                      <span class="mini-badge blue" id="router-mode-badge">AUTO</span>
+                    </div>
+                    <div class="node-sub" id="router-model-label">—</div>
+                    <div class="node-tags">
+                      <span class="mini-badge">No Hidden Swap</span>
+                    </div>
+                    <div class="port port-right" id="port-router-out"></div>
+                  </div>
+                </div>
+
+                <!-- Col 4: Target Channels -->
+                <div class="graph-col">
+                  <div class="wf-node clickable" id="node-local" data-target="local" onclick="selectCanvasChannel('local')">
+                    <div class="port port-left" id="port-local-in"></div>
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon emerald">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+                        </div>
+                        <span class="node-title">Local GPU (Ollama)</span>
+                      </div>
+                      <span class="mini-badge emerald hidden" id="badge-local-active">Active</span>
+                    </div>
+                    <div class="node-sub" id="local-target-model">Офлайн</div>
+                    <div class="node-tags">
+                      <span class="mini-badge" id="local-gpu-tag">Local</span>
+                    </div>
+                  </div>
+
+                  <div class="wf-node clickable" id="node-cloud" data-target="cloud" onclick="selectCanvasChannel('cloud')">
+                    <div class="port port-left" id="port-cloud-in"></div>
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon blue">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/></svg>
+                        </div>
+                        <span class="node-title">Cloud API</span>
+                      </div>
+                      <span class="mini-badge emerald hidden" id="badge-cloud-active">Active</span>
+                    </div>
+                    <div class="node-sub" id="cloud-target-model">—</div>
+                    <div class="node-tags">
+                      <span class="mini-badge" id="cloud-pool-badge">API Pool</span>
+                      <span class="mini-badge rose hidden" id="cloud-airgap-badge">Air-Gap Block</span>
+                    </div>
+                  </div>
+
+                  <div class="wf-node clickable" id="node-web" data-target="web" onclick="selectCanvasChannel('web')">
+                    <div class="port port-left" id="port-web-in"></div>
+                    <div class="node-head">
+                      <div class="node-title-wrap">
+                        <div class="node-icon slate">
+                          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 0 0 18"/></svg>
+                        </div>
+                        <span class="node-title" title="Chrome / Edge / Яндекс / Opera / Firefox">Browser Bridge</span>
+                      </div>
+                      <span class="mini-badge emerald hidden" id="badge-web-active">Active</span>
+                    </div>
+                    <div class="node-sub" id="web-target-model">Web Session</div>
+                    <div class="node-tags">
+                      <span class="mini-badge">Web Auth</span>
+                      <span class="mini-badge hidden" id="bridge-usage-badge"></span>
+                      <span class="mini-badge rose hidden" id="web-airgap-badge">Air-Gap Block</span>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Resizable Horizontal Splitter -->
+          <div id="orch-resizer" class="orch-resizer" title="Потяните для изменения высоты панелей"></div>
+
+          <div class="orch-bottom-pane" id="orch-bottom-pane">
+          <!-- Breakpoint Resume Bar -->
+          <div id="breakpoint-bar" class="breakpoint-bar hidden">
             <span>Остановлено на контрольной точке перед этапом «Исполнитель»</span>
+            <button type="button" onclick="resumeBreakpoint()" class="btn btn-primary btn-sm">Продолжить</button>
           </div>
-          <button onclick="resumeBreakpoint()" class="h-7 px-3 rounded bg-cobalt text-white text-[12px] font-medium inline-flex items-center gap-1.5 hover:bg-[#0955A3]">
-            <i data-lucide="play" class="w-3.5 h-3.5"></i>
-            <span>Продолжить</span>
+
+          <!-- Cascade Task Composer -->
+          <div class="cascade-composer">
+            <div class="composer-quick">
+              <div class="quick-chips">
+                <button type="button" onclick="runQuickPrompt('refactor')" class="quick-chip">Рефакторинг auth.py</button>
+                <button type="button" onclick="runQuickPrompt('rework')" class="quick-chip">Тест REJECT → Rework</button>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;">
+                <span class="field-hint" id="composer-target-hint">Цель: —</span>
+                <button type="button" id="btn-toggle-traces" onclick="toggleTraceDrawer()" class="quick-chip">Ответы (<span id="trace-count-badge">0</span>)</button>
+                <button type="button" onclick="clearSession()" class="quick-chip" title="Очистить историю ответов">Очистить</button>
+              </div>
+            </div>
+            <form onsubmit="handlePromptSubmit(event)" class="composer-form">
+              <input
+                id="prompt-input"
+                type="text"
+                autocomplete="off"
+                placeholder="Задача для каскада или выбранной модели (например: проверь и оптимизируй core/auth.py)..."
+                class="composer-input"
+              />
+              <button id="btn-send" type="submit" class="btn btn-primary">Выполнить</button>
+            </form>
+          </div>
+
+          <!-- Collapsible Live Trace / Response Output -->
+          <div id="trace-backdrop" class="trace-backdrop hidden" onclick="toggleTraceExpand(false)"></div>
+          <div id="trace-drawer" class="trace-drawer hidden">
+            <div class="trace-drawer-head">
+              <span>Вывод оркестратора (поток ответа)</span>
+              <div style="display:flex;align-items:center;gap:10px;">
+                <button type="button" id="btn-copy-trace" onclick="copyLatestTrace()" class="btn btn-ghost btn-sm" style="height:22px;padding:0 8px;font-size:11px;">Копировать</button>
+                <button type="button" id="btn-expand-traces" onclick="toggleTraceExpand()" class="btn btn-ghost btn-sm" style="height:22px;padding:0 8px;font-size:11px;">Развернуть</button>
+                <button type="button" onclick="toggleTraceDrawer(false)" style="color:var(--text-muted);font-size:11px;">Свернуть</button>
+              </div>
+            </div>
+            <div id="trace-stream" class="trace-stream-list"></div>
+          </div>
+          <div id="trace-resizer" class="trace-resizer hidden" title="Потяните для изменения высоты области вывода"></div>
+
+          <!-- BOTTOM TELEMETRY & CONSOLE (190px) -->
+          <div class="telemetry-bar">
+            <!-- 1. Live Console -->
+            <div class="tele-block">
+              <div class="tele-head">
+                <span class="tele-title">Live Console (ActivityTracker)</span>
+                <button type="button" onclick="clearActivityFeed()" style="font-size:11px;color:var(--text-muted);">Очистить</button>
+              </div>
+              <div class="console-box" id="activity-feed-list">
+                <div class="log-line"><span class="log-msg" style="color:var(--text-muted);">Ожидание событий шлюза...</span></div>
+              </div>
+            </div>
+
+            <!-- 2. Mini Latency (TTFT) -->
+            <div class="tele-block">
+              <div class="tele-head">
+                <span class="tele-title">Mini Latency (TTFT)</span>
+                <span class="tele-value blue" id="metric-latency-val">— ms</span>
+              </div>
+              <div class="chart-wrap">
+                <svg class="mini-chart-svg" id="latency-svg" viewBox="0 0 220 96" preserveAspectRatio="none"></svg>
+                <div class="chart-foot">
+                  <span>posl. запросы</span>
+                  <span>avg: <span id="metric-latency-avg">—</span> ms</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 3. Token / Throughput & Savings -->
+            <div class="tele-block">
+              <div class="tele-head">
+                <span class="tele-title">Мониторинг и токены</span>
+                <span class="tele-value emerald" id="metric-tokens">0</span>
+              </div>
+              <div class="chart-wrap">
+                <svg class="mini-chart-svg" id="speed-svg" viewBox="0 0 220 96" preserveAspectRatio="none"></svg>
+                <div class="chart-foot">
+                  <span>In: <span id="metric-prompt-tokens">0</span> · Out: <span id="metric-completion-tokens">0</span> · <span id="metric-cost">$0.00</span></span>
+                  <span>Фактически обработано: <span id="metric-actual-processed">0</span></span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 4. Server / GPU Status -->
+            <div class="tele-block">
+              <div class="tele-head">
+                <span class="tele-title">Server / GPU Status</span>
+                <span class="mini-badge emerald" id="server-listen-badge">Listen</span>
+              </div>
+              <div class="status-metrics">
+                <div class="metric-row">
+                  <span class="metric-label">Шлюз</span>
+                  <span class="metric-val" id="tele-endpoint">127.0.0.1:8000</span>
+                </div>
+                <div>
+                  <div class="metric-row">
+                    <span class="metric-label" id="gpu-name-label">GPU / VRAM</span>
+                    <span class="metric-val" id="vram-text">—</span>
+                  </div>
+                  <div class="vram-bar-bg">
+                    <div class="vram-bar-fill" id="vram-fill"></div>
+                  </div>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">Каналы</span>
+                  <span class="metric-val" id="channels-summary">API: 0 · GPU: 0 · Web: 0</span>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">Запросов / DLP</span>
+                  <span class="metric-val"><span id="session-req-count">0</span> · <span id="metric-dlp">0</span></span>
+                </div>
+              </div>
+            </div>
+          </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 2: MODELS & POOL
+             ================================================================ -->
+        <section id="view-models" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Модели и пул (Провайдеры и веб-сессии)</h1>
+                <p class="page-desc">Подключённые API-ключи, кастомные провайдеры и локальные модели Ollama</p>
+              </div>
+              <div class="page-actions">
+                <label class="inline-flex" style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;font-size:12px;color:var(--text-secondary);">
+                  <input id="toggle-show-inactive" type="checkbox" onchange="renderAccountsTable()" />
+                  <span>Показать неактивные</span>
+                </label>
+                <button type="button" onclick="openAddKeyModal()" class="btn btn-primary">+ Подключить ключ</button>
+                <button type="button" id="btn-discovery" onclick="runModelDiscovery()" class="btn btn-ghost">Model Discovery</button>
+                <button type="button" id="btn-healer" onclick="runConfigHealer()" class="btn btn-ghost">Config Healer</button>
+              </div>
+            </div>
+
+            <div class="web-auth-strip">
+              <div style="font-size:12px;">
+                <strong>Веб-подписки:</strong>
+                <span style="color:var(--text-secondary);margin-left:4px;">Вход через браузер без API-ключей</span>
+              </div>
+              <div class="web-auth-btns">
+                <button type="button" onclick="startWebAuth('gemini')" class="btn btn-ghost btn-sm">Войти в Gemini</button>
+                <button type="button" onclick="startWebAuth('chatgpt')" class="btn btn-ghost btn-sm">Войти в ChatGPT</button>
+                <button type="button" onclick="startWebAuth('claude')" class="btn btn-ghost btn-sm">Войти в Claude</button>
+                <button type="button" onclick="startWebAuth('deepseek')" class="btn btn-ghost btn-sm">Войти в DeepSeek</button>
+                <button type="button" onclick="startWebAuth('qwen')" class="btn btn-ghost btn-sm">Войти в Qwen</button>
+                <button type="button" onclick="startWebAuth('grok')" class="btn btn-ghost btn-sm">Войти в Grok</button>
+                <button type="button" onclick="promptAddWebAccount()" class="btn btn-ghost btn-sm">+ Аккаунт</button>
+              </div>
+            </div>
+
+            <div id="bridge-usage-panel" class="web-auth-strip" style="padding:8px 14px;flex-wrap:wrap;gap:10px;">
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
+                <strong title="Chrome / Edge / Яндекс / Opera / Firefox">Лимиты Browser Bridge (Gemini Web):</strong>
+                <span id="bridge-usage-windows" style="font-family:var(--font-mono);color:var(--text-secondary);">Нет данных</span>
+                <span id="bridge-usage-updated" class="field-hint"></span>
+                <span id="detected-browser-badge" class="mini-badge slate" title="Chrome / Edge / Яндекс / Opera / Firefox">Браузер: поиск...</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <label class="inline-check" style="font-size:12px;" title="Автоматически поднимать фоновый браузер (Chrome / Edge / Яндекс / Opera / Firefox), если мост не подключён">
+                  <input type="checkbox" id="toggle-browser-autolaunch" onchange="toggleBrowserAutolaunch(this.checked)" checked />
+                  <span>Автоподъём фонового браузера</span>
+                </label>
+                <label class="inline-check" style="font-size:12px;" title="Автоматически запускать локальный сервер Ollama в фоне, если порт 11434 недоступен">
+                  <input type="checkbox" id="toggle-ollama-autolaunch" onchange="toggleOllamaAutolaunch(this.checked)" checked />
+                  <span>Автозапуск Ollama</span>
+                </label>
+                <button type="button" id="btn-refresh-bridge-usage" onclick="refreshBridgeUsage()" class="btn btn-ghost btn-sm">Обновить лимиты</button>
+              </div>
+            </div>
+
+            <div id="models-action-log" class="surface-card card-pad hidden" style="padding:9px 14px;display:flex;align-items:center;justify-content:space-between;font-family:var(--font-mono);font-size:12px;">
+              <span id="models-action-text"></span>
+              <button type="button" onclick="document.getElementById('models-action-log').classList.add('hidden')" class="btn btn-ghost btn-sm">✕</button>
+            </div>
+
+            <div id="pool-totals-bar" class="pool-totals-bar hidden"></div>
+
+            <div class="surface-card">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Аккаунт</th>
+                      <th>Провайдер / Канал</th>
+                      <th>Модели</th>
+                      <th>Квота / Прокси</th>
+                      <th>Задержка</th>
+                      <th>Статус</th>
+                      <th style="text-align:right;">Действия</th>
+                    </tr>
+                  </thead>
+                  <tbody id="accounts-tbody"></tbody>
+                </table>
+              </div>
+              <div id="zero-quota-footer" class="hidden" style="padding:8px 14px;border-top:1px solid var(--border);background:var(--bg-canvas);display:flex;align-items:center;justify-content:space-between;font-size:11.5px;color:var(--text-secondary);">
+                <span id="zero-quota-summary" title="">Скрыто (0/0 Free Tier): 0</span>
+                <button type="button" onclick="resetZeroQuotas()" class="btn btn-ghost btn-sm">Сбросить</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 3: SOLUTIONS DB (REAL HISTORY + ARCHITECTURE PATTERNS)
+             ================================================================ -->
+        <section id="view-solutions" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">База решений и история запросов</h1>
+                <p class="page-desc">Недавние выполненные задачи и проверенные инварианты маршрутизации ZCA</p>
+              </div>
+              <input type="search" id="solutions-search" oninput="renderSolutionsTab()" class="field-input" style="width:240px;" placeholder="Поиск по истории и решениям..." />
+            </div>
+            <div class="grid-2" id="solutions-grid"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 4: DLP & IP SHIELD
+             ================================================================ -->
+        <section id="view-dlp" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">DLP и IP-Щит</h1>
+                <p class="page-desc">Обратимое маскирование секретов в RAM перед отправкой во внешние модели</p>
+              </div>
+              <div class="page-actions">
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
+                  <input id="dlp-pol-keys" type="checkbox" checked onchange="runDlpBench()" />
+                  <span>API-ключи</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
+                  <input id="dlp-pol-ips" type="checkbox" checked onchange="runDlpBench()" />
+                  <span>RFC1918 IP</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;">
+                  <input id="dlp-pol-hosts" type="checkbox" checked onchange="runDlpBench()" />
+                  <span>Внутренние хосты</span>
+                </label>
+                <label style="display:inline-flex;align-items:center;gap:5px;font-size:12px;color:var(--accent-rose);font-weight:500;cursor:pointer;">
+                  <input id="dlp-pol-airgap" type="checkbox" onchange="syncGlobalFlags('dlp')" />
+                  <span>Air-Gap</span>
+                </label>
+              </div>
+            </div>
+
+            <div class="dlp-workbench">
+              <div class="dlp-pane">
+                <div class="dlp-pane-head">
+                  <span>Исходный фрагмент</span>
+                  <button type="button" onclick="insertSampleDlp()" style="color:var(--accent-blue);font-size:11px;text-transform:none;">Подставить пример</button>
+                </div>
+                <textarea id="dlp-input" oninput="runDlpBench()" spellcheck="false" class="dlp-textarea" placeholder="Вставьте фрагмент кода с токенами, ключами или локальными IP..."></textarea>
+              </div>
+              <div class="dlp-pane">
+                <div class="dlp-pane-head">
+                  <span>Очищенный вывод (в облако)</span>
+                  <div style="display:flex;align-items:center;gap:8px;text-transform:none;">
+                    <span id="dlp-count-badge" style="font-family:var(--font-mono);color:var(--accent-rose);">0 скрыто</span>
+                    <button type="button" onclick="copyTextById('dlp-output-raw')" class="btn btn-ghost btn-sm">Копировать</button>
+                  </div>
+                </div>
+                <pre id="dlp-output" class="dlp-output-pre"></pre>
+                <textarea id="dlp-output-raw" class="sr-only" aria-hidden="true"></textarea>
+              </div>
+            </div>
+
+            <div class="surface-card">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Токен</th>
+                      <th>Категория</th>
+                      <th>Оригинал (локально)</th>
+                      <th style="text-align:right;">Статус</th>
+                    </tr>
+                  </thead>
+                  <tbody id="dlp-map-tbody" style="font-family:var(--font-mono);"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 5: IDE INTEGRATIONS
+             ================================================================ -->
+        <section id="view-ide" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Интеграции IDE</h1>
+                <p class="page-desc">Подключение Antigravity, Cursor, VS Code, Windsurf с автобэкапом конфигов</p>
+              </div>
+              <div class="segmented">
+                <button type="button" data-ide-tab="ui" onclick="switchIdeTab('ui')" class="ide-tab-btn segmented-btn active">Автонастройка (UI)</button>
+                <button type="button" data-ide-tab="cli" onclick="switchIdeTab('cli')" class="ide-tab-btn segmented-btn">Терминал (CLI)</button>
+              </div>
+            </div>
+
+            <div id="ide-tab-ui" style="display:flex;flex-direction:column;gap:14px;">
+              <div class="surface-card card-pad" style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+                <div style="display:flex;flex-direction:column;gap:4px;">
+                  <div style="display:flex;align-items:center;gap:8px;">
+                    <span class="node-title">Экономия лимитов IDE (MCP Offload)</span>
+                    <span id="offloading-status-badge" class="mini-badge slate">ВЫКЛ</span>
+                  </div>
+                  <span style="font-size:12px;color:var(--text-secondary);">Разрешает IDE делегировать рутинные задачи (тесты, выжимку логов, шаблоны) в пул ZCA через MCP.</span>
+                </div>
+                <label class="switch" title="Включить или выключить MCP Offloading">
+                  <input type="checkbox" id="toggle-offloading" onchange="toggleOffloading(this.checked)" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+              <div class="grid-2">
+                <div class="surface-card card-pad">
+                  <div class="node-head">
+                    <span class="node-title">Параметры OpenAI &amp; MCP шлюза</span>
+                    <span id="ide-gateway-port-badge" class="mini-badge emerald">127.0.0.1:8000</span>
+                  </div>
+                  <div class="copy-field">
+                    <span id="ide-base-url-text">http://127.0.0.1:8000/v1</span>
+                    <button type="button" id="ide-base-url-btn" onclick="copyGatewayUrl('/v1')" class="btn btn-ghost btn-sm">Base URL</button>
+                  </div>
+                  <div class="copy-field">
+                    <span>sk-zero-copy</span>
+                    <button type="button" onclick="copyPlainText('sk-zero-copy')" class="btn btn-ghost btn-sm">API Key</button>
+                  </div>
+                  <div class="copy-field">
+                    <span id="ide-mcp-url-text">http://127.0.0.1:8000/mcp</span>
+                    <button type="button" id="ide-mcp-url-btn" onclick="copyGatewayUrl('/mcp')" class="btn btn-ghost btn-sm">MCP HTTP</button>
+                  </div>
+                </div>
+                <div class="surface-card card-pad">
+                  <div class="node-head">
+                    <span class="node-title">Сниппет MCP (Antigravity / Cursor)</span>
+                    <button type="button" onclick="copyTextById('mcp-json-block')" class="btn btn-ghost btn-sm">Копировать JSON</button>
+                  </div>
+                  <div class="code-block" id="mcp-json-block">{
+  "mcpServers": {
+    "zero-copy-agent": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "transport": "http",
+      "headers": { "Authorization": "Bearer sk-zero-copy" }
+    }
+  }
+}</div>
+                </div>
+              </div>
+
+              <div class="surface-card">
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Среда разработки</th>
+                        <th>Статус</th>
+                        <th>Путь конфигурации</th>
+                        <th style="text-align:right;">Действия</th>
+                      </tr>
+                    </thead>
+                    <tbody id="ide-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+
+              <div class="surface-card card-pad">
+                <div class="node-head">
+                  <span class="node-title">Журнал снимков (Auto-Rollback)</span>
+                  <span id="backup-count" class="mini-badge">0 снимков</span>
+                </div>
+                <div id="backup-log" style="font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);margin-top:6px;"></div>
+              </div>
+            </div>
+
+            <div id="ide-tab-cli" class="surface-card hidden"></div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 6: FULL LOGS
+             ================================================================ -->
+        <section id="view-logs" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Сквозной журнал ActivityTracker</h1>
+                <p class="page-desc">Реальные запросы от IDE, MCP и Web UI: запрошенная и фактическая модель, канал, TTFT и статус</p>
+              </div>
+              <div class="page-actions">
+                <button type="button" onclick="clearActivityFeed()" class="btn btn-ghost">Очистить журнал</button>
+              </div>
+            </div>
+            <div class="surface-card">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Время</th>
+                      <th>Источник</th>
+                      <th>Запрос → Фактическая цель</th>
+                      <th>Канал</th>
+                      <th>TTFT / Длительность</th>
+                      <th>Статус</th>
+                    </tr>
+                  </thead>
+                  <tbody id="full-logs-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 7: MANUAL
+             ================================================================ -->
+        <section id="view-manual" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Справочное руководство zero-copy-agent</h1>
+                <p class="page-desc">Настройка оркестрации, подбор локальных моделей и безопасный откат IDE</p>
+              </div>
+              <button type="button" onclick="openOrchestrationModal()" class="btn btn-primary">Настроить оркестрацию</button>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:6px;">Оборудование и рекомендации</h2>
+              <div id="manual-hardware-summary" class="code-block">Определение видеокарты и памяти...</div>
+            </div>
+
+            <div class="grid-2">
+              <div class="surface-card card-pad">
+                <h2 class="node-title" style="margin-bottom:6px;">1. Замкнутый конвейер (DAG)</h2>
+                <p class="page-desc">Архитектор строит план, Исполнитель пишет код, Local Hard Gate проверяет синтаксис и тесты, Аудитор сверяет результат с задачей. При провале запускается автоматический реворк.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 8: ADMINISTRATION
+             ================================================================ -->
+        <section id="view-admin" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Администрирование</h1>
+                <p class="page-desc">Состояние локального шлюза, пути данных, фоновые службы и удаление ПО</p>
+              </div>
+              <div class="page-actions">
+                <button type="button" id="btn-check-updates" onclick="checkUpdates()" class="btn btn-ghost">Проверить обновления</button>
+              </div>
+            </div>
+
+            <div class="surface-card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+              <h2 class="node-title">Сводка доступности сервера и служб</h2>
+              <div class="status-metrics">
+                <div class="metric-row">
+                  <span class="metric-label">Адрес и порт шлюза</span>
+                  <span class="metric-val" id="admin-server-endpoint">127.0.0.1:8000</span>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">Каталог данных (ZCA_DATA_DIR)</span>
+                  <span class="metric-val" id="admin-data-dir" style="font-family:var(--font-mono);">—</span>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">BrowserLauncher</span>
+                  <span class="metric-val" id="admin-browser-status">—</span>
+                </div>
+                <div class="metric-row">
+                  <span class="metric-label">OllamaLauncher</span>
+                  <span class="metric-val" id="admin-ollama-status">—</span>
+                </div>
+              </div>
+              <div id="update-status-line" class="update-status-line hidden"></div>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:6px;">Удаление ПО с ПК</h2>
+              <p class="page-desc" style="margin-bottom:10px;">Очищает конфиги всех IDE от настроек шлюза, удаляет локальный кэш и завершает работу zero-copy-agent.</p>
+              <button type="button" onclick="openUninstallModal()" class="btn btn-danger-outline btn-sm">Удалить ПО с ПК</button>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- ZONE 4: RIGHT PANEL — ROUTING RULES & POLICIES (280px) -->
+      <aside class="right-panel" id="right-panel">
+        <div class="panel-header">
+          <span class="panel-title">Routing Rules &amp; Policies</span>
+          <span class="mini-badge blue" id="inspector-mode-badge">AUTO</span>
+        </div>
+
+        <div class="panel-section">
+          <div class="field-group">
+            <label class="field-label" for="global-model-select">
+              <span>Активная модель</span>
+              <span class="field-hint">Default</span>
+            </label>
+            <select id="global-model-select" onchange="onGlobalModelChange()" aria-label="Активная модель" class="field-select">
+              <option value="" disabled selected>— Загрузка моделей... —</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;">
+            <span class="section-label">Модели по ролям</span>
+            <button type="button" onclick="openOrchestrationModal()" style="font-size:11px;color:var(--accent-blue);font-weight:500;">Подробнее</button>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="right-role-architect">
+              <span>1. Архитектор</span>
+              <span class="field-hint">Plan</span>
+            </label>
+            <select id="right-role-architect" onchange="onRightRoleChange('architect')" class="field-select"></select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="right-role-executor">
+              <span>2. Исполнитель</span>
+              <span class="field-hint">Code</span>
+            </label>
+            <select id="right-role-executor" onchange="onRightRoleChange('executor')" class="field-select"></select>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="right-role-gate">
+              <span>3. Local Hard Gate</span>
+              <span class="field-hint">Verify</span>
+            </label>
+            <input id="right-role-gate" type="text" value="python -m py_compile" onchange="onRightGateChange()" class="field-input" style="font-family:var(--font-mono);font-size:11.5px;" />
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="right-role-reviewer">
+              <span>4. Аудит</span>
+              <span class="field-hint">Review</span>
+            </label>
+            <select id="right-role-reviewer" onchange="onRightRoleChange('reviewer')" class="field-select"></select>
+          </div>
+        </div>
+
+        <div class="panel-section">
+          <button type="button" class="accordion-toggle" onclick="togglePoliciesAccordion()" aria-expanded="false" aria-controls="policies-accordion-body">
+            <span class="section-label" style="margin-bottom:0;">Политики и ограничения</span>
+            <span id="policies-arrow" class="accordion-arrow">▸</span>
           </button>
-        </div>
 
-        <!-- Bottom Composer Band -->
-        <div class="border-t border-hairline bg-panel px-4 py-2.5 shrink-0">
-          <div class="flex flex-wrap items-center gap-1.5 mb-2">
-            <button onclick="runQuickPrompt('refactor')" class="h-6 px-2 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-cobalt hover:text-cobalt inline-flex items-center gap-1.5">
-              <i data-lucide="file-code" class="w-3 h-3 text-muted"></i>
-              <span>Рефакторинг auth.py</span>
-            </button>
-            <button onclick="runQuickPrompt('rework')" class="h-6 px-2 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-amber hover:text-amber inline-flex items-center gap-1.5">
-              <i data-lucide="rotate-ccw" class="w-3 h-3 text-amber"></i>
-              <span>Тест REJECT -> Rework</span>
-            </button>
-          </div>
-          <form onsubmit="handlePromptSubmit(event)" class="flex items-center gap-2">
-            <input
-              id="prompt-input"
-              type="text"
-              autocomplete="off"
-              placeholder="Задача для каскада (например: добавить валидацию JWT в core/auth.py)..."
-              class="flex-1 h-8 px-3 rounded bg-surface border border-hairline text-[13px] text-ink placeholder:text-muted focus:outline-none focus:border-cobalt"
-            />
-            <button id="btn-send" type="submit" class="h-8 px-3 rounded bg-cobalt text-white text-[12px] font-medium inline-flex items-center gap-1.5 hover:bg-[#0955A3] disabled:opacity-50 shrink-0">
-              <i data-lucide="send" class="w-3.5 h-3.5"></i>
-              <span>Выполнить</span>
-            </button>
-          </form>
-        </div>
-      </section>
+          <div id="policies-accordion-body" class="accordion-body hidden">
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <span class="toggle-name">DLP (Privacy Masking)</span>
+                <span class="toggle-desc">Скрывать ключи, пароли и локальные IP до отправки</span>
+              </div>
+              <label class="switch" aria-label="DLP Privacy Masking">
+                <input id="toggle-dlp" type="checkbox" checked onchange="syncGlobalFlags('panel')" />
+                <span class="slider indigo"></span>
+              </label>
+            </div>
 
-      <!-- Right Inspector Panel (340px on desktop) -->
-      <aside class="w-full lg:w-[340px] shrink-0 border-t lg:border-t-0 lg:border-l border-hairline bg-panel flex flex-col max-h-[260px] lg:max-h-none overflow-y-auto">
-        <!-- DAG Stages Section -->
-        <div class="px-3.5 py-2.5 border-b border-hairline bg-surface flex items-center justify-between">
-          <h2 class="text-[12px] font-semibold text-ink uppercase">DAG-Конвейер</h2>
-          <span id="inspector-mode-badge" class="font-mono text-[11px] text-cobalt bg-panel border border-hairline px-1.5 py-0.5 rounded">AUTO</span>
-        </div>
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <span class="toggle-name">BPE-IR</span>
+                <span class="toggle-desc">Символическое сжатие контекста (<span id="inspector-ir-level">L2 Symbolic DSL</span>)</span>
+              </div>
+              <label class="switch" aria-label="BPE-IR">
+                <input id="toggle-ir" type="checkbox" checked onchange="syncGlobalFlags('panel')" />
+                <span class="slider indigo"></span>
+              </label>
+            </div>
 
-        <div id="dag-stage-list" class="divide-y divide-hairline border-b border-hairline bg-surface">
-          <!-- Rendered dynamically -->
-        </div>
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <span class="toggle-name">Air-Gap</span>
+                <span class="toggle-desc">Только локальная Ollama (<span id="inspector-routing-zone">Hybrid</span>)</span>
+              </div>
+              <label class="switch" aria-label="Air-Gap">
+                <input id="toggle-airgap" type="checkbox" onchange="syncGlobalFlags('toolbar')" />
+                <span class="slider rose"></span>
+              </label>
+            </div>
 
-        <!-- Session Telemetry Grid: Мониторинг и токены -->
-        <div class="px-3.5 py-2 border-b border-hairline bg-panel flex items-center justify-between">
-          <h2 class="text-[12px] font-semibold text-ink uppercase">Телеметрия сессии · Мониторинг и токены</h2>
-        </div>
-        <div class="grid grid-cols-2 divide-x divide-y divide-hairline bg-surface border-b border-hairline">
-          <div class="p-3" title="Фактически обработано токенов через конвейер">
-            <div class="text-[11px] text-muted">Сэкономлено токенов</div>
-            <div id="metric-tokens" class="font-mono text-[15px] font-semibold text-ink mt-0.5">0</div>
-            <div class="text-[9px] text-muted font-mono mt-0.5">Фактически обработано: <span id="metric-actual-processed">0</span></div>
-          </div>
-          <div class="p-3">
-            <div class="text-[11px] text-muted">Экономия (USD)</div>
-            <div id="metric-cost" class="font-mono text-[15px] font-semibold text-emerald mt-0.5">$0.00</div>
-          </div>
-          <div class="p-3">
-            <div class="text-[11px] text-muted">Скрыто DLP</div>
-            <div id="metric-dlp" class="font-mono text-[15px] font-semibold text-crimson mt-0.5">0</div>
-          </div>
-          <div class="p-3">
-            <div class="text-[11px] text-muted">Циклы реворка</div>
-            <div id="metric-rework" class="font-mono text-[15px] font-semibold text-amber mt-0.5">0</div>
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <span class="toggle-name">Точка останова</span>
+                <span class="toggle-desc">Пауза перед этапом «Исполнитель»</span>
+              </div>
+              <label class="switch" aria-label="Точка останова">
+                <input id="btn-breakpoint" type="checkbox" onchange="toggleBreakpoint()" />
+                <span class="slider amber"></span>
+              </label>
+            </div>
+
+            <div class="stepper-row" style="margin-top:8px;padding-top:8px;border-top:1px solid var(--border);">
+              <div>
+                <div class="toggle-name">Макс. реворк</div>
+                <div class="toggle-desc">Повторы при провале проверок</div>
+              </div>
+              <div class="stepper-ctrl">
+                <button type="button" onclick="stepRework(-1)" class="stepper-btn" aria-label="Уменьшить">−</button>
+                <span id="rework-val" class="stepper-val">2</span>
+                <button type="button" onclick="stepRework(1)" class="stepper-btn" aria-label="Увеличить">+</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <!-- Compact Active Policies Strip -->
-        <div class="px-3.5 py-2.5 text-[11px] text-muted space-y-1.5">
-          <div class="flex items-center justify-between">
-            <span>Протокол шлюза</span>
-            <span class="font-mono text-ink">/v1/chat/completions · /sse</span>
-          </div>
-          <div class="flex items-center justify-between">
-            <span>Уровень IR-сжатия</span>
-            <span id="inspector-ir-level" class="font-mono text-ink">L2 Symbolic DSL</span>
-          </div>
-          <div class="flex items-center justify-between">
-            <span>Контур маршрутизации</span>
-            <span id="inspector-routing-zone" class="font-mono text-emerald">Hybrid (Cloud + GPU)</span>
+        <div class="safety-box">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="m9 12 2 2 4-4"/>
+          </svg>
+          <div>
+            <div class="safety-title">No Hidden Fallbacks</div>
+            <div class="safety-text">Выбранная модель не подменяется молча. Ошибки провайдера возвращаются явно.</div>
           </div>
         </div>
       </aside>
-    </main>
-
-    <!-- ==================================================================== -->
-    <!-- VIEW 2: МОДЕЛИ И ПУЛ (Провайдеры и веб-сессии)                        -->
-    <!-- ==================================================================== -->
-    <main id="view-models" class="view-pane hidden flex-1 flex flex-col min-h-0 overflow-hidden">
-      <!-- Operational Sub-header Band -->
-      <div class="px-4 py-2.5 border-b border-hairline bg-panel flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div class="flex items-center gap-4">
-          <h1 class="text-[13px] font-semibold text-ink">Аккаунты и пул квот (Провайдеры и веб-сессии)</h1>
-          <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] text-muted hover:text-ink">
-            <input id="toggle-show-inactive" type="checkbox" onchange="renderAccountsTable()" class="sr-only" />
-            <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            <span>Показать неактивные</span>
-          </label>
-        </div>
-        <div class="flex items-center gap-2">
-          <button onclick="openAddKeyModal()" class="h-7 px-2.5 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-cobalt/90 inline-flex items-center gap-1.5">
-            <i data-lucide="plus" class="w-3.5 h-3.5"></i>
-            <span>+ Подключить ключ</span>
-          </button>
-          <button id="btn-discovery" onclick="runModelDiscovery()" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[12px] font-medium text-ink hover:border-cobalt hover:text-cobalt inline-flex items-center gap-1.5">
-            <i data-lucide="radar" class="w-3.5 h-3.5 text-cobalt"></i>
-            <span>Model Discovery</span>
-          </button>
-          <button id="btn-healer" onclick="runConfigHealer()" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[12px] font-medium text-ink hover:border-emerald hover:text-emerald inline-flex items-center gap-1.5">
-            <i data-lucide="wrench" class="w-3.5 h-3.5 text-emerald"></i>
-            <span>Config Healer</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Web Subscriptions Quick Auth Band -->
-      <div class="px-4 py-2 border-b border-hairline bg-surface/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div class="flex items-center gap-2 text-[12px]">
-          <span class="font-medium text-ink flex items-center gap-1.5">
-            <i data-lucide="globe" class="w-3.5 h-3.5 text-cobalt"></i>
-            <span>Веб-подписки:</span>
-          </span>
-          <span class="text-muted text-[11px]">Бесплатный вход через браузер без API-ключей</span>
-        </div>
-        <div class="flex items-center gap-2">
-          <button onclick="startWebAuth('gemini')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-cobalt hover:text-cobalt inline-flex items-center gap-1.5 transition" title="Войти в Gemini">
-            <i data-lucide="key" class="w-3 h-3 text-cobalt"></i>
-            <span>Войти в Gemini</span>
-          </button>
-          <button onclick="startWebAuth('chatgpt')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-emerald hover:text-emerald inline-flex items-center gap-1.5 transition" title="Войти в ChatGPT">
-            <i data-lucide="key" class="w-3 h-3 text-emerald"></i>
-            <span>Войти в ChatGPT</span>
-          </button>
-          <button onclick="startWebAuth('claude')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-amber hover:text-amber inline-flex items-center gap-1.5 transition" title="Войти в Claude">
-            <i data-lucide="key" class="w-3 h-3 text-amber"></i>
-            <span>Войти в Claude</span>
-          </button>
-          <button onclick="startWebAuth('deepseek')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-sky-500 hover:text-sky-500 inline-flex items-center gap-1.5 transition" title="Войти в DeepSeek">
-            <i data-lucide="key" class="w-3 h-3 text-sky-500"></i>
-            <span>Войти в DeepSeek</span>
-          </button>
-          <button onclick="startWebAuth('qwen')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-purple-500 hover:text-purple-500 inline-flex items-center gap-1.5 transition" title="Войти в Qwen">
-            <i data-lucide="key" class="w-3 h-3 text-purple-500"></i>
-            <span>Войти в Qwen</span>
-          </button>
-          <button onclick="startWebAuth('grok')" class="h-7 px-2.5 rounded bg-surface border border-hairline text-[11px] font-medium text-ink hover:border-rose-500 hover:text-rose-500 inline-flex items-center gap-1.5 transition" title="Войти в Grok">
-            <i data-lucide="key" class="w-3 h-3 text-rose-500"></i>
-            <span>Войти в Grok</span>
-          </button>
-          <button onclick="promptAddWebAccount()" class="h-7 px-2 rounded bg-surface border border-hairline text-[11px] font-medium text-muted hover:border-cobalt hover:text-cobalt inline-flex items-center gap-1 transition" title="Добавить дополнительный веб-аккаунт">
-            <i data-lucide="plus" class="w-3 h-3"></i>
-            <span>+ Аккаунт</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Healer / Discovery Inline Output Band -->
-      <div id="models-action-log" class="hidden px-4 py-2 border-b border-hairline bg-surface font-mono text-[12px] flex items-center justify-between gap-2 shrink-0">
-        <span id="models-action-text" class="truncate"></span>
-        <button onclick="document.getElementById('models-action-log').classList.add('hidden')" class="text-muted hover:text-ink">
-          <i data-lucide="x" class="w-3.5 h-3.5"></i>
-        </button>
-      </div>
-
-      <!-- Dense Accounts Table -->
-      <div class="flex-1 overflow-auto">
-        <table class="w-full text-left border-collapse min-w-[780px]">
-          <thead class="bg-panel border-b border-hairline sticky top-0 z-10">
-            <tr class="text-[11px] font-semibold text-muted uppercase">
-              <th class="py-2 px-4">Аккаунт</th>
-              <th class="py-2 px-3">Провайдер</th>
-              <th class="py-2 px-3">Модели</th>
-              <th class="py-2 px-3 w-[180px]">Квота RPM / TPM</th>
-              <th class="py-2 px-3">Задержка EWMA</th>
-              <th class="py-2 px-3">Статус</th>
-              <th class="py-2 px-4 text-right">Действия</th>
-            </tr>
-          </thead>
-          <tbody id="accounts-tbody" class="divide-y divide-hairline bg-surface text-[12px]">
-            <!-- Rendered dynamically -->
-          </tbody>
-        </table>
-      </div>
-    </main>
-
-    <!-- ==================================================================== -->
-    <!-- VIEW 3: DLP И IP-ЩИТ                                                  -->
-    <!-- ==================================================================== -->
-    <main id="view-dlp" class="view-pane hidden flex-1 flex flex-col min-h-0 overflow-hidden">
-      <!-- Policy Switches Band -->
-      <div class="px-4 py-2.5 border-b border-hairline bg-panel flex flex-wrap items-center gap-x-6 gap-y-2 shrink-0">
-        <span class="text-[12px] font-semibold text-ink uppercase">Политики фильтрации</span>
-        <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] text-ink">
-          <input id="dlp-pol-keys" type="checkbox" checked onchange="runDlpBench()" class="sr-only" />
-          <span class="toggle-track toggle-emerald"><span class="toggle-thumb"></span></span>
-          <span>API-ключи и токены</span>
-        </label>
-        <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] text-ink">
-          <input id="dlp-pol-ips" type="checkbox" checked onchange="runDlpBench()" class="sr-only" />
-          <span class="toggle-track toggle-emerald"><span class="toggle-thumb"></span></span>
-          <span>Локальные IP (RFC1918)</span>
-        </label>
-        <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] text-ink">
-          <input id="dlp-pol-hosts" type="checkbox" checked onchange="runDlpBench()" class="sr-only" />
-          <span class="toggle-track toggle-emerald"><span class="toggle-thumb"></span></span>
-          <span>Проприетарные идентификаторы</span>
-        </label>
-        <label class="inline-flex items-center gap-1.5 cursor-pointer text-[12px] text-crimson font-medium">
-          <input id="dlp-pol-airgap" type="checkbox" onchange="syncGlobalFlags('dlp')" class="sr-only" />
-          <span class="toggle-track toggle-crimson"><span class="toggle-thumb"></span></span>
-          <span>Air-Gapped IP-Core (блокировать облако)</span>
-        </label>
-      </div>
-
-      <!-- Split Live Sanitizer Workbench -->
-      <div class="flex-1 flex flex-col min-h-0 overflow-y-auto">
-        <div class="grid grid-cols-1 lg:grid-cols-2 divide-y lg:divide-y-0 lg:divide-x divide-hairline border-b border-hairline min-h-[260px]">
-          <!-- Left Raw Input -->
-          <div class="flex flex-col bg-surface">
-            <div class="px-4 py-2 border-b border-hairline bg-panel flex items-center justify-between">
-              <span class="text-[11px] font-semibold text-muted uppercase">Исходный фрагмент (Локальный периметр)</span>
-              <button onclick="insertSampleDlp()" class="font-mono text-[11px] text-cobalt hover:underline">Подставить пример</button>
-            </div>
-            <textarea
-              id="dlp-input"
-              oninput="runDlpBench()"
-              spellcheck="false"
-              placeholder="Вставьте сюда любой фрагмент кода, конфиг с ключами, паролями или IP-адресами для проверки маскирования..."
-              class="flex-1 w-full p-4 font-mono text-[12px] leading-relaxed text-ink bg-surface resize-none focus:outline-none min-h-[200px] select-text"
-            ></textarea>
-          </div>
-
-          <!-- Right Sanitized Output -->
-          <div class="flex flex-col bg-surface">
-            <div class="px-4 py-2 border-b border-hairline bg-panel flex items-center justify-between">
-              <span class="text-[11px] font-semibold text-muted uppercase">Очищенный вывод (В облако)</span>
-              <div class="flex items-center gap-2">
-                <span id="dlp-count-badge" class="font-mono text-[11px] font-medium text-crimson">4 скрыто</span>
-                <button onclick="copyTextById('dlp-output-raw')" class="icon-btn tip tip-left" data-tip="Копировать" title="Копировать" aria-label="Копировать">
-                  <i data-lucide="copy" class="w-3.5 h-3.5"></i>
-                </button>
-              </div>
-            </div>
-            <pre id="dlp-output" class="flex-1 p-4 font-mono text-[12px] leading-relaxed text-ink bg-surface overflow-x-auto whitespace-pre-wrap break-all m-0 select-text"></pre>
-            <textarea id="dlp-output-raw" class="sr-only" aria-hidden="true"></textarea>
-          </div>
-        </div>
-
-        <!-- Token Mapping Table -->
-        <div class="px-4 py-2 border-b border-hairline bg-panel flex items-center justify-between">
-          <span class="text-[11px] font-semibold text-muted uppercase">Таблица обратимой токенизации (Только локально в RAM)</span>
-          <span class="font-mono text-[11px] text-emerald">AST-Safe · Checksum OK</span>
-        </div>
-        <div class="overflow-x-auto bg-surface flex-1">
-          <table class="w-full text-left border-collapse min-w-[600px]">
-            <thead class="border-b border-hairline bg-panel/50 text-[11px] text-muted uppercase">
-              <tr>
-                <th class="py-2 px-4">Токен</th>
-                <th class="py-2 px-3">Категория</th>
-                <th class="py-2 px-3">Оригинал (локально)</th>
-                <th class="py-2 px-4 text-right">Статус</th>
-              </tr>
-            </thead>
-            <tbody id="dlp-map-tbody" class="divide-y divide-hairline font-mono text-[12px]">
-              <!-- Rendered dynamically -->
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </main>
-
-    <!-- ==================================================================== -->
-    <!-- VIEW 4: ИНТЕГРАЦИИ IDE                                                -->
-    <!-- ==================================================================== -->
-    <main id="view-ide" class="view-pane hidden flex-1 flex flex-col min-h-0 overflow-hidden">
-      <!-- Segmented Sub-tabs Band -->
-      <div class="px-4 py-2.5 border-b border-hairline bg-panel flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div class="inline-flex items-center bg-surface border border-hairline rounded p-0.5" role="tablist">
-          <button data-ide-tab="ui" onclick="switchIdeTab('ui')" class="ide-tab-btn h-6 px-3 rounded-[3px] text-[12px] font-medium bg-panel text-ink border border-hairline">Автонастройка (UI)</button>
-          <button data-ide-tab="cli" onclick="switchIdeTab('cli')" class="ide-tab-btn h-6 px-3 rounded-[3px] text-[12px] font-medium text-muted border border-transparent hover:text-ink">Терминал (CLI)</button>
-        </div>
-        <span class="font-mono text-[11px] text-muted">Бэкапы: ~/.zero-copy-agent/backups/</span>
-      </div>
-
-      <!-- IDE UI Tab -->
-      <div id="ide-tab-ui" class="flex-1 flex flex-col min-h-0 overflow-hidden">
-        <div class="flex-1 overflow-auto">
-          <table class="w-full text-left border-collapse min-w-[740px]">
-            <thead class="bg-panel border-b border-hairline sticky top-0 z-10 text-[11px] font-semibold text-muted uppercase">
-              <tr>
-                <th class="py-2 px-4">Среда разработки</th>
-                <th class="py-2 px-3">Статус</th>
-                <th class="py-2 px-3">Путь конфигурации</th>
-                <th class="py-2 px-4 text-right">Действия</th>
-              </tr>
-            </thead>
-            <tbody id="ide-tbody" class="divide-y divide-hairline bg-surface text-[12px]">
-              <!-- Rendered dynamically -->
-            </tbody>
-          </table>
-        </div>
-
-        <!-- Backup Snapshots Log Band -->
-        <div class="border-t border-hairline bg-panel shrink-0 max-h-[150px] flex flex-col">
-          <div class="px-4 py-1.5 border-b border-hairline text-[11px] font-semibold text-muted uppercase flex items-center justify-between">
-            <span>Журнал снимков (Auto-Rollback)</span>
-            <span id="backup-count" class="font-mono text-ink">2 снимка</span>
-          </div>
-          <div id="backup-log" class="overflow-y-auto divide-y divide-hairline bg-surface font-mono text-[11px] text-muted">
-            <!-- Rendered dynamically -->
-          </div>
-        </div>
-      </div>
-
-      <!-- IDE CLI Tab -->
-      <div id="ide-tab-cli" class="hidden flex-1 overflow-auto bg-surface divide-y divide-hairline">
-        <!-- Rendered dynamically -->
-      </div>
-    </main>
-
-    <!-- ==================================================================== -->
-    <!-- VIEW 5: РУКОВОДСТВО И ИНСТРУКЦИИ                                     -->
-    <!-- ==================================================================== -->
-    <main id="view-manual" class="view-pane hidden flex-1 flex flex-col min-h-0 overflow-y-auto bg-surface">
-      <div class="px-6 py-4 border-b border-hairline bg-panel flex items-center justify-between shrink-0">
-        <div>
-          <h1 class="text-[16px] font-semibold text-ink">Справочное руководство zero-copy-agent</h1>
-          <p class="text-[12px] text-muted mt-0.5">Практические инструкции по настройке оркестрации, IDE, локальных моделей и безопасности</p>
-        </div>
-        <div class="flex items-center gap-2">
-          <button onclick="switchView('orchestrator')" class="h-7 px-3 rounded bg-surface border border-hairline text-[12px] font-medium text-ink hover:bg-panel">К оркестратору</button>
-        </div>
-      </div>
-
-      <div class="p-6 max-w-4xl space-y-6">
-        <!-- Section 1: Оркестрация под свои задачи -->
-        <div class="p-5 bg-panel border border-hairline rounded space-y-3">
-          <div class="flex items-center justify-between">
-            <div class="flex items-center gap-2">
-              <i data-lucide="git-branch" class="w-5 h-5 text-cobalt"></i>
-              <h2 class="text-[14px] font-semibold text-ink">1. Как настроить оркестрацию под свои задачи</h2>
-            </div>
-            <button onclick="openOrchestrationModal()" class="h-7 px-3 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-[#0955A3]">Настроить мою оркестрацию</button>
-          </div>
-          <p class="text-[13px] text-muted leading-relaxed">
-            Оркестратор работает по принципу закрытого конвейера (DAG). Вы можете гибко переназначать модели для каждой роли:
-          </p>
-          <ul class="text-[12px] text-ink space-y-1.5 list-disc pl-5">
-            <li><strong>Архитектор (Gemini 4 Neon / Claude):</strong> Создает пошаговый план решения (Blueprint) и спецификацию без написания тяжелого кода.</li>
-            <li><strong>Исполнитель (Локальная Qwen / Облако):</strong> Генерирует чистый код строго по утвержденному плану.</li>
-            <li><strong>Local Hard Gate (Автопроверка):</strong> Локально компилирует код и прогоняет тесты (<code class="bg-surface px-1.5 py-0.5 rounded border border-hairline font-mono">python -m py_compile</code>, <code class="bg-surface px-1.5 py-0.5 rounded border border-hairline font-mono">pytest</code>). Если проверка падает, код не уходит наружу, а отправляется на исправление.</li>
-            <li><strong>Аудитор:</strong> Финальная сверка архитектуры с исходным запросом.</li>
-          </ul>
-        </div>
-
-        <!-- Section 2: Подбор локальных LLM под ваше железо -->
-        <div class="p-5 bg-panel border border-hairline rounded space-y-3">
-          <div class="flex items-center gap-2">
-            <i data-lucide="cpu" class="w-5 h-5 text-emerald"></i>
-            <h2 class="text-[14px] font-semibold text-ink">2. Рекомендации по локальным моделям под ваше железо</h2>
-          </div>
-          <div id="manual-hardware-summary" class="p-3 bg-surface border border-hairline rounded font-mono text-[12px] text-ink">
-            Определяем видеокарту и память...
-          </div>
-          <p class="text-[13px] text-muted leading-relaxed">
-            Модели серии <strong>Qwen2.5-Coder</strong> и <strong>DeepSeek-Coder</strong> дают максимальную точность на локальном железе:
-          </p>
-          <div class="overflow-x-auto">
-            <table class="w-full text-left text-[12px] border-collapse bg-surface border border-hairline rounded">
-              <thead class="bg-panel border-b border-hairline text-muted uppercase text-[10px]">
-                <tr>
-                  <th class="py-2 px-3">Память видеокарты / RAM</th>
-                  <th class="py-2 px-3">Рекомендуемая модель</th>
-                  <th class="py-2 px-3">Назначение</th>
-                  <th class="py-2 px-3 text-right">Команда запуска</th>
-                </tr>
-              </thead>
-              <tbody class="divide-y divide-hairline font-mono text-[11px]">
-                <tr>
-                  <td class="py-2 px-3 text-muted">2–4 ГБ (Встроенная/Ноутбук)</td>
-                  <td class="py-2 px-3 text-ink font-semibold">Qwen2.5-Coder 1.5B / 3B</td>
-                  <td class="py-2 px-3 font-sans text-muted">Быстрый инлайн-автокомплит</td>
-                  <td class="py-2 px-3 text-right"><code class="bg-panel px-1.5 py-0.5 rounded text-cobalt select-all">ollama run qwen2.5-coder:1.5b</code></td>
-                </tr>
-                <tr>
-                  <td class="py-2 px-3 text-muted">6–8 ГБ (RTX 3060, 4060, RX 6600)</td>
-                  <td class="py-2 px-3 text-ink font-semibold">Qwen2.5-Coder 7B (Q4_K_M)</td>
-                  <td class="py-2 px-3 font-sans text-muted">Повседневный качественный кодинг</td>
-                  <td class="py-2 px-3 text-right"><code class="bg-panel px-1.5 py-0.5 rounded text-cobalt select-all">ollama run qwen2.5-coder:7b</code></td>
-                </tr>
-                <tr>
-                  <td class="py-2 px-3 text-muted">12–16 ГБ (Local GPU · Ollama)</td>
-                  <td class="py-2 px-3 text-emerald font-semibold">Qwen2.5-Coder 14B (Q4_K_M)</td>
-                  <td class="py-2 px-3 font-sans text-muted">Глубокое понимание архитектуры, тесты</td>
-                  <td class="py-2 px-3 text-right"><code class="bg-panel px-1.5 py-0.5 rounded text-cobalt select-all">ollama run qwen2.5-coder:14b</code></td>
-                </tr>
-                <tr>
-                  <td class="py-2 px-3 text-muted">24+ ГБ (RTX 3090, 4090, Mac M-Max)</td>
-                  <td class="py-2 px-3 text-ink font-semibold">Qwen2.5-Coder 32B (Q4_K_M)</td>
-                  <td class="py-2 px-3 font-sans text-muted">Тяжелый рефакторинг целых проектов</td>
-                  <td class="py-2 px-3 text-right"><code class="bg-panel px-1.5 py-0.5 rounded text-cobalt select-all">ollama run qwen2.5-coder:32b</code></td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <!-- Section 3: Интеграции IDE и безопасный откат -->
-        <div class="p-5 bg-panel border border-hairline rounded space-y-3">
-          <div class="flex items-center gap-2">
-            <i data-lucide="terminal-square" class="w-5 h-5 text-cobalt"></i>
-            <h2 class="text-[14px] font-semibold text-ink">3. Подключение IDE и как работает кнопка «Откатить»</h2>
-          </div>
-          <p class="text-[13px] text-muted leading-relaxed">
-            Вкладка <strong>«Интеграции IDE»</strong> настраивает ваши редакторы в 1 клик:
-          </p>
-          <ul class="text-[12px] text-ink space-y-1.5 list-disc pl-5">
-            <li><strong>VS Code + Continue:</strong> Создает или дополняет <code class="font-mono bg-surface px-1 rounded">~/.continue/config.yaml</code>, подключая локальный шлюз <code class="font-mono text-cobalt">http://127.0.0.1:8000/v1</code>.</li>
-            <li><strong>Cursor, Windsurf, Antigravity:</strong> Подключают нативный сервер MCP по адресу <code class="font-mono text-cobalt">http://127.0.0.1:8000/sse</code>.</li>
-            <li><strong>Безопасный откат:</strong> Перед каждым изменением создается снимок в <code class="font-mono bg-surface px-1 rounded">~/.zero-copy-agent/backups/</code>. Нажатие на кнопку <strong>«Откатить»</strong> гарантированно убирает добавленные модели zero-copy и возвращает редактор в исходное состояние.</li>
-          </ul>
-        </div>
-
-        <!-- Section 4: DLP и защита секретов -->
-        <div class="p-5 bg-panel border border-hairline rounded space-y-3">
-          <div class="flex items-center gap-2">
-            <i data-lucide="shield-check" class="w-5 h-5 text-crimson"></i>
-            <h2 class="text-[14px] font-semibold text-ink">4. DLP и IP-Щит: защита ваших данных</h2>
-          </div>
-          <p class="text-[13px] text-muted leading-relaxed">
-            Перед тем как запрос передается в модель, движок на лету заменяет пароли, токены, ключи доступа и приватные IP-адреса на обратимые плейсхолдеры в оперативной памяти (RAM). В ответе модели эти значения бесшовно восстанавливаются. Облачные провайдеры никогда не видят ваши реальные секреты.
-          </p>
-        </div>
-
-        <!-- Section 5: Полное удаление ПО -->
-        <div class="p-5 bg-panel border border-hairline rounded space-y-3">
-          <div class="flex items-center gap-2">
-            <i data-lucide="trash-2" class="w-5 h-5 text-crimson"></i>
-            <h2 class="text-[14px] font-semibold text-ink">5. Полное удаление ПО с компьютера</h2>
-          </div>
-          <p class="text-[13px] text-muted leading-relaxed">
-            Если вы захотите удалить zero-copy-agent, вам не нужно вручную чистить конфиги. Нажмите кнопку «Удалить ПО с ПК» — программа автоматически восстановит чистые файлы всех ваших IDE, сотрет служебные бэкапы и закроется.
-          </p>
-          <div>
-            <button onclick="openUninstallModal()" class="h-7 px-3 rounded bg-surface border border-crimson/40 text-crimson text-[12px] font-medium hover:bg-crimson/10">Удалить zero-copy-agent</button>
-          </div>
-        </div>
-      </div>
-    </main>
-
-    <!-- Modal: Подключение провайдера / API-ключа -->
-    <div id="modal-add-key" class="fixed inset-0 bg-black/40 z-50 hidden flex items-center justify-center p-4">
-      <div class="bg-surface border border-hairline rounded-md w-full max-w-md shadow-xl overflow-hidden flex flex-col">
-        <div class="px-5 py-3.5 border-b border-hairline bg-panel flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <i data-lucide="key-round" class="w-4 h-4 text-cobalt"></i>
-            <h3 class="text-[13px] font-semibold text-ink">Подключение провайдера или API-ключа</h3>
-          </div>
-          <button onclick="closeAddKeyModal()" class="text-muted hover:text-ink"><i data-lucide="x" class="w-4 h-4"></i></button>
-        </div>
-        <form onsubmit="submitAddKeyForm(event)" class="p-5 space-y-4">
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-muted mb-1">Провайдер / Пресет</label>
-            <select id="add-key-provider" onchange="onProviderPresetChange()" class="w-full h-8 px-2 rounded bg-panel border border-hairline text-[12px] font-mono text-ink focus:outline-none focus:border-cobalt">
-              <option value="deepseek">DeepSeek API (api.deepseek.com)</option>
-              <option value="qwen">Qwen / DashScope Alibaba (compatible-mode)</option>
-              <option value="grok">xAI Grok API (api.x.ai)</option>
-              <option value="openrouter">OpenRouter Gateway (openrouter.ai)</option>
-              <option value="groq">Groq LPU Fast Inference (api.groq.com)</option>
-              <option value="gemini">Google Gemini API (generativelanguage.googleapis.com)</option>
-              <option value="openai">OpenAI API (api.openai.com)</option>
-              <option value="anthropic">Anthropic Claude API (api.anthropic.com)</option>
-              <option value="custom">Пользовательский OpenAI-Compatible (любой URL)</option>
-              <option value="ollama">Локальная Ollama (без ключа)</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-muted mb-1">Базовый адрес API (Base URL)</label>
-            <input id="add-key-base-url" type="text" value="https://api.deepseek.com/v1" placeholder="https://api.deepseek.com/v1" class="w-full h-8 px-2.5 rounded bg-panel border border-hairline text-[12px] font-mono text-ink focus:outline-none focus:border-cobalt" />
-            <span class="text-[10px] text-muted block mt-1">Автоматически подставляется из пресета, можно изменить для своего сервера.</span>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-muted mb-1">API-ключ или токен</label>
-            <input id="add-key-secret" type="password" placeholder="sk-..." class="w-full h-8 px-2.5 rounded bg-panel border border-hairline text-[12px] font-mono text-ink focus:outline-none focus:border-cobalt" />
-            <span class="text-[10px] text-muted block mt-1">Ключи хранятся только локально в зашифрованном виде.</span>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold uppercase text-muted mb-1">Пользовательское имя (алиас)</label>
-            <input id="add-key-alias" type="text" placeholder="Например: Мой DeepSeek V3/R1" class="w-full h-8 px-2.5 rounded bg-panel border border-hairline text-[12px] text-ink focus:outline-none focus:border-cobalt" />
-          </div>
-          <div class="pt-2 flex items-center justify-end gap-2 border-t border-hairline">
-            <button type="button" onclick="closeAddKeyModal()" class="h-7 px-3 rounded bg-surface border border-hairline text-[12px] text-muted hover:text-ink">Отмена</button>
-            <button type="submit" id="btn-submit-key" class="h-7 px-3 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-cobalt/90">Сохранить</button>
-          </div>
-        </form>
-      </div>
     </div>
+  </div>
 
-    <!-- Modal: Настройка оркестрации под пользователя -->
-    <div id="modal-orchestration" class="fixed inset-0 bg-black/40 z-50 hidden flex items-center justify-center p-4">
-      <div class="bg-surface border border-hairline rounded-md w-full max-w-lg shadow-xl overflow-hidden flex flex-col">
-        <div class="px-5 py-3.5 border-b border-hairline bg-panel flex items-center justify-between">
-          <div class="flex items-center gap-2">
-            <i data-lucide="sliders" class="w-4 h-4 text-cobalt"></i>
-            <h3 class="text-[13px] font-semibold text-ink">Мои настройки оркестрации</h3>
-          </div>
-          <button onclick="closeOrchestrationModal()" class="text-muted hover:text-ink"><i data-lucide="x" class="w-4 h-4"></i></button>
-        </div>
-        <form onsubmit="saveOrchestrationForm(event)" class="p-5 space-y-4">
-          <div>
-            <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Модель Архитектора / Planner (Blueprint & спецификация)</label>
-            <select id="orch-architect-model" class="w-full h-8 px-2 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt">
-              <option value="gemini-4-neon">Gemini 4 Neon (Deeper Analysis)</option>
-              <option value="deepseek-reasoner">DeepSeek R1 (DeepThink / Reasoner)</option>
-              <option value="gemini-advanced">Gemini Argon (Web)</option>
-              <option value="claude-3-7-sonnet">Claude 3.7 Sonnet (Thinking)</option>
-              <option value="qwen-max">Qwen Max (Flagship)</option>
-              <option value="grok-3">xAI Grok 3 (Reasoning)</option>
-              <option value="qwen2.5-coder:14b">Qwen2.5-Coder 14B (Local)</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Модель Исполнителя / Coder (Кодогенерация)</label>
-            <select id="orch-coder-model" class="w-full h-8 px-2 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt">
-              <option value="qwen2.5-coder:14b">Qwen2.5-Coder 14B (Local GPU)</option>
-              <option value="qwen-coder">Qwen 2.5 Coder (Cloud / Web)</option>
-              <option value="deepseek-chat">DeepSeek V3 (Chat / Coder)</option>
-              <option value="gpt-4o">OpenAI GPT-4o</option>
-              <option value="grok-3-mini">xAI Grok 3 Mini</option>
-              <option value="gemini-4-neon">Gemini 4 Neon (Cloud)</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Модель Аудитора / Reviewer (Кросс-ревью и семантический аудит)</label>
-            <select id="orch-reviewer-model" class="w-full h-8 px-2 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt">
-              <option value="gemini-4-neon">Gemini 4 Neon (Deeper Analysis)</option>
-              <option value="chatgpt-plus">ChatGPT Plus / GPT-4o</option>
-              <option value="grok-3">xAI Grok 3</option>
-              <option value="claude-3-7-sonnet">Claude 3.7 Sonnet</option>
-              <option value="deepseek-reasoner">DeepSeek R1</option>
-            </select>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Резервный порядок переключения (Fallback Order через запятую)</label>
-            <input id="orch-fallback-order" type="text" value="gemini, deepseek, qwen, chatgpt, grok, claude, ollama" placeholder="например: gemini, deepseek, qwen, chatgpt, grok, claude, ollama" class="w-full h-8 px-2.5 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt" />
-            <span class="text-[10px] text-muted block mt-1">Определяет автоматический переход при 429, таймауте или исчерпании лимитов.</span>
-          </div>
-          <div>
-            <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Команда Hard Gate (Автотест перед выдачей)</label>
-            <input id="orch-gate-cmd" type="text" value="python -m py_compile" placeholder="например: python -m py_compile или pytest" class="w-full h-8 px-2.5 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt" />
-          </div>
-          <div class="grid grid-cols-2 gap-3">
-            <div>
-              <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Макс. циклы реворка</label>
-              <input id="orch-max-rework" type="number" min="0" max="10" value="2" class="w-full h-8 px-2.5 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt" />
+  <!-- ======================================================================
+       MODAL 1: ПОДКЛЮЧЕНИЕ ПРОВАЙДЕРА / API-КЛЮЧА
+       ====================================================================== -->
+  <div id="modal-add-key" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title">Подключение провайдера или API-ключа</span>
+        <button type="button" onclick="closeAddKeyModal()" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form onsubmit="submitAddKeyForm(event)" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="modal-body">
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="add-key-provider">Провайдер / Пресет</label>
+              <select id="add-key-provider" onchange="onProviderPresetChange()" class="field-select">
+                <option value="deepseek">DeepSeek API (api.deepseek.com)</option>
+                <option value="qwen">Qwen / DashScope Alibaba</option>
+                <option value="grok">xAI Grok API (api.x.ai)</option>
+                <option value="openrouter">OpenRouter Gateway</option>
+                <option value="groq">Groq LPU Fast Inference</option>
+                <option value="gemini">Google Gemini API</option>
+                <option value="openai">OpenAI API (api.openai.com)</option>
+                <option value="anthropic">Anthropic Claude API</option>
+                <option value="custom">Свой провайдер / прокси</option>
+                <option value="ollama">Локальная Ollama (без ключа)</option>
+              </select>
             </div>
-            <div>
-              <label class="block text-[11px] font-semibold text-muted uppercase mb-1">Режим по умолчанию</label>
-              <select id="orch-mode" class="w-full h-8 px-2 font-mono text-[12px] bg-panel border border-hairline rounded focus:outline-none focus:border-cobalt">
+            <div class="field-group">
+              <label class="field-label" for="add-key-name">Имя / ID провайдера</label>
+              <input id="add-key-name" type="text" placeholder="openrouter, custom-1" class="field-input" style="font-family:var(--font-mono);" />
+            </div>
+          </div>
+
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="add-key-protocol">Протокол</label>
+              <select id="add-key-protocol" onchange="onProviderProtocolChange()" class="field-select">
+                <option value="openai_compatible">OpenAI-compatible (/chat/completions)</option>
+                <option value="anthropic">Anthropic (/messages)</option>
+                <option value="gemini">Gemini (:generateContent)</option>
+                <option value="gemini_web_cookies">Gemini Web (Cookies)</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="add-key-proxy-mode">Прокси</label>
+              <select id="add-key-proxy-mode" onchange="onProxyModeChange()" class="field-select">
+                <option value="auto">Авто (auto)</option>
+                <option value="direct">Напрямую (direct)</option>
+                <option value="custom">Указать URL прокси</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="add-key-proxy-url-wrap" class="field-group hidden">
+            <label class="field-label" for="add-key-proxy-url">Proxy URL</label>
+            <input id="add-key-proxy-url" type="text" placeholder="http://127.0.0.1:7890" class="field-input" style="font-family:var(--font-mono);" />
+          </div>
+
+          <div id="add-key-base-url-wrap" class="field-group">
+            <label class="field-label" for="add-key-base-url">Базовый адрес API (Base URL)</label>
+            <input id="add-key-base-url" type="text" value="https://api.deepseek.com/v1" class="field-input" style="font-family:var(--font-mono);" />
+          </div>
+
+          <div id="add-key-secret-wrap" class="field-group">
+            <label class="field-label" for="add-key-secret">API-ключ или токен</label>
+            <div style="display:flex;gap:8px;">
+              <input id="add-key-secret" type="password" placeholder="sk-..." class="field-input" style="flex:1;font-family:var(--font-mono);" />
+              <button type="button" id="btn-probe-provider" onclick="probeAndLoadProviderModels()" class="btn btn-ghost">Проверить и загрузить</button>
+            </div>
+            <div id="add-key-probe-status" class="field-hint hidden" style="margin-top:3px;"></div>
+          </div>
+
+          <div id="add-key-cookies-fields" class="field-group hidden" style="gap:8px;">
+            <div class="field-group">
+              <label class="field-label" for="add-key-psid">__Secure-1PSID</label>
+              <input id="add-key-psid" type="password" placeholder="g.a000..." class="field-input" style="font-family:var(--font-mono);" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="add-key-psidts">__Secure-1PSIDTS (опционально)</label>
+              <input id="add-key-psidts" type="password" placeholder="sidts-..." class="field-input" style="font-family:var(--font-mono);" />
+            </div>
+            <div class="field-hint">F12 → Application → Cookies → gemini.google.com</div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="add-key-models">Модели (через запятую)</label>
+            <textarea id="add-key-models" rows="2" placeholder="deepseek-chat, gpt-4o" class="field-textarea"></textarea>
+            <div id="add-key-models-chips" class="model-chip-list"></div>
+          </div>
+
+          <div class="field-group">
+            <label class="field-label" for="add-key-alias">Пользовательское имя (алиас)</label>
+            <input id="add-key-alias" type="text" placeholder="Например: Мой OpenRouter" class="field-input" />
+          </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" onclick="closeAddKeyModal()" class="btn btn-ghost">Отмена</button>
+          <button type="submit" id="btn-submit-key" class="btn btn-primary">Сохранить</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 2: НАСТРОЙКА ОРКЕСТРАЦИИ
+       ====================================================================== -->
+  <div id="modal-orchestration" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title">Мои настройки оркестрации</span>
+        <button type="button" onclick="closeOrchestrationModal()" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <form onsubmit="saveOrchestrationForm(event)" style="display:flex;flex-direction:column;min-height:0;flex:1;">
+        <div class="modal-body">
+          <div class="field-group">
+            <label class="field-label" for="orch-architect-model">Модель Архитектора / Planner</label>
+            <select id="orch-architect-model" class="field-select">
+              <option value="gemini-4-hydrogen">Gemini 4 Hydrogen</option>
+              <option value="gemini-4-neon">Gemini 4 Neon</option>
+              <option value="gemini-4-argon">Gemini 4 Argon</option>
+              <option value="gemini-4-carbon">Gemini 4 Carbon</option>
+              <option value="gemini-3.8-flash">Gemini 3.8 Flash</option>
+              <option value="gemini-2.5-pro">Gemini 2.5 Pro</option>
+              <option value="gemini-2.5-flash">Gemini 2.5 Flash</option>
+            </select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="orch-coder-model">Модель Исполнителя / Coder</label>
+            <select id="orch-coder-model" class="field-select"></select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="orch-reviewer-model">Модель Аудитора / Reviewer</label>
+            <select id="orch-reviewer-model" class="field-select"></select>
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="orch-fallback-order">Резервный порядок (Fallback Order)</label>
+            <input id="orch-fallback-order" type="text" value="gemini, deepseek, qwen, chatgpt, grok, claude, ollama" class="field-input" style="font-family:var(--font-mono);" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="orch-gate-cmd">Команда Hard Gate</label>
+            <input id="orch-gate-cmd" type="text" value="python -m py_compile" class="field-input" style="font-family:var(--font-mono);" />
+          </div>
+          <div class="form-grid-2">
+            <div class="field-group">
+              <label class="field-label" for="orch-max-rework">Макс. циклы реворка</label>
+              <input id="orch-max-rework" type="number" min="0" max="10" value="2" class="field-input" style="font-family:var(--font-mono);" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="orch-mode">Режим по умолчанию</label>
+              <select id="orch-mode" class="field-select">
                 <option value="auto">Авто (Auto-Architect)</option>
                 <option value="cascade">Каскад (Cascade)</option>
                 <option value="manual">Ручной (Direct)</option>
               </select>
             </div>
           </div>
-          <div class="pt-2 flex items-center justify-end gap-2 border-t border-hairline">
-            <button type="button" onclick="closeOrchestrationModal()" class="h-8 px-3 rounded bg-surface border border-hairline text-[12px] font-medium text-muted hover:text-ink">Отмена</button>
-            <button type="submit" class="h-8 px-3 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-[#0955A3]">Сохранить настройки</button>
-          </div>
-        </form>
-      </div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" onclick="closeOrchestrationModal()" class="btn btn-ghost">Отмена</button>
+          <button type="submit" class="btn btn-primary">Сохранить настройки</button>
+        </div>
+      </form>
     </div>
-
-    <!-- Modal: Доступно обновление -->
-    <div id="modal-update" class="fixed inset-0 bg-black/40 z-50 hidden flex items-center justify-center p-4">
-      <div class="bg-surface border border-hairline rounded-md w-full max-w-md shadow-xl overflow-hidden flex flex-col">
-        <div class="px-5 py-3.5 border-b border-hairline bg-panel flex items-center justify-between">
-          <div class="flex items-center gap-2 text-cobalt font-semibold text-[13px]">
-            <i data-lucide="arrow-down-circle" class="w-4 h-4"></i>
-            <span id="update-modal-header">Доступно обновление</span>
-          </div>
-          <button onclick="closeUpdateModal()" class="text-muted hover:text-ink"><i data-lucide="x" class="w-4 h-4"></i></button>
-        </div>
-        <div class="p-5 space-y-3">
-          <div class="flex items-baseline justify-between">
-            <span class="text-[12px] text-muted">Текущая версия: <span id="update-modal-curr-ver" class="font-mono text-ink">v1.2.0</span></span>
-            <span class="text-[12px] font-semibold text-emerald">Новая версия: <span id="update-modal-new-ver" class="font-mono">v1.2.0</span></span>
-          </div>
-          <p id="update-modal-descr" class="text-[12px] text-ink leading-relaxed">
-            На GitHub доступна новая версия zero-copy-agent с обновлениями и исправлениями.
-          </p>
-          <div id="update-modal-notes-box" class="p-3 bg-panel border border-hairline rounded text-[11px] font-mono text-muted max-h-36 overflow-y-auto whitespace-pre-wrap"></div>
-
-          <!-- Progress bar for in-app download -->
-          <div id="update-progress-container" class="hidden space-y-1.5 pt-2">
-            <div class="flex justify-between text-[11px]">
-              <span id="update-progress-label" class="text-ink font-medium">Подготовка к загрузке...</span>
-              <span id="update-progress-pct" class="font-mono text-cobalt font-semibold">0%</span>
-            </div>
-            <div class="w-full bg-panel border border-hairline rounded-full h-2 overflow-hidden">
-              <div id="update-progress-bar" class="bg-cobalt h-full transition-all duration-150" style="width: 0%"></div>
-            </div>
-          </div>
-        </div>
-        <div class="px-5 py-3 border-t border-hairline bg-panel flex items-center justify-between">
-          <a id="btn-manual-download" href="#" target="_blank" class="text-[11px] text-muted hover:text-ink underline">Скачать вручную</a>
-          <div class="flex items-center gap-2">
-            <button id="btn-update-later" onclick="closeUpdateModal()" class="h-8 px-3 rounded bg-surface border border-hairline text-[12px] font-medium text-muted hover:text-ink">Позже</button>
-            <button id="btn-inapp-update" onclick="installUpdateNow()" class="h-8 px-4 rounded bg-cobalt text-white text-[12px] font-medium hover:bg-[#0955A3] inline-flex items-center gap-1.5 shadow">
-              <i data-lucide="zap" class="w-3.5 h-3.5"></i>
-              <span>Обновить прямо сейчас</span>
-            </button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- Modal: Полное удаление ПО -->
-    <div id="modal-uninstall" class="fixed inset-0 bg-black/40 z-50 hidden flex items-center justify-center p-4">
-      <div class="bg-surface border border-hairline rounded-md w-full max-w-md shadow-xl overflow-hidden flex flex-col">
-        <div class="px-5 py-3.5 border-b border-hairline bg-panel flex items-center justify-between">
-          <div class="flex items-center gap-2 text-crimson font-semibold text-[13px]">
-            <i data-lucide="alert-triangle" class="w-4 h-4"></i>
-            <span>Полное удаление программы с компьютера</span>
-          </div>
-          <button onclick="closeUninstallModal()" class="text-muted hover:text-ink"><i data-lucide="x" class="w-4 h-4"></i></button>
-        </div>
-        <div class="p-5 space-y-3">
-          <p class="text-[12px] text-ink leading-relaxed">
-            Вы действительно хотите полностью удалить zero-copy-agent и все его конфигурации?
-          </p>
-          <ul class="text-[11px] text-muted space-y-1 list-disc pl-5">
-            <li>Все среды разработки (VS Code, Cursor, Windsurf, Antigravity) будут автоматически очищены от настроек шлюза.</li>
-            <li>Локальные файлы моделей, подписок и кэша будут полностью удалены.</li>
-            <li>Приложение сразу завершит работу и закроет все процессы.</li>
-          </ul>
-          <label class="inline-flex items-center gap-2 cursor-pointer pt-2 text-[12px] text-ink">
-            <input type="checkbox" id="uninstall-keep-backups" class="rounded border-hairline text-cobalt" />
-            <span>Сохранить резервные копии конфигов на диске (~/.zero-copy-agent/backups)</span>
-          </label>
-        </div>
-        <div class="px-5 py-3 border-t border-hairline bg-panel flex items-center justify-end gap-2">
-          <button onclick="closeUninstallModal()" class="h-8 px-3 rounded bg-surface border border-hairline text-[12px] font-medium text-muted hover:text-ink">Отмена</button>
-          <button id="btn-confirm-uninstall" onclick="executeUninstall()" class="h-8 px-3 rounded bg-crimson text-white text-[12px] font-medium hover:bg-[#A31616]">Удалить всё и закрыть программу</button>
-        </div>
-      </div>
-    </div>
-
   </div>
 
+  <!-- ======================================================================
+       MODAL 3: ОБНОВЛЕНИЕ
+       ====================================================================== -->
+  <div id="modal-update" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-head">
+        <span class="modal-title" id="update-modal-header">Доступно обновление</span>
+        <button type="button" onclick="closeUpdateModal()" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <div style="display:flex;justify-content:space-between;font-size:12px;">
+          <span>Текущая: <strong id="update-modal-curr-ver">v1.2.0</strong></span>
+          <span style="color:var(--accent-emerald-dark);">Новая: <strong id="update-modal-new-ver">v1.2.0</strong></span>
+        </div>
+        <p id="update-modal-descr" style="font-size:12px;color:var(--text-secondary);"></p>
+        <div id="update-modal-notes-box" class="code-block" style="max-height:140px;white-space:pre-wrap;"></div>
+        <div id="update-progress-container" class="hidden">
+          <div style="display:flex;justify-content:space-between;font-size:11px;margin-bottom:4px;">
+            <span id="update-progress-label">Подготовка...</span>
+            <span id="update-progress-pct">0%</span>
+          </div>
+          <div class="vram-bar-bg"><div id="update-progress-bar" class="vram-bar-fill"></div></div>
+        </div>
+      </div>
+      <div class="modal-foot" style="justify-content:space-between;">
+        <a id="btn-manual-download" href="#" target="_blank" style="font-size:11.5px;color:var(--text-secondary);text-decoration:underline;">Скачать вручную</a>
+        <div style="display:flex;gap:8px;">
+          <button type="button" id="btn-update-later" onclick="closeUpdateModal()" class="btn btn-ghost">Позже</button>
+          <button type="button" id="btn-inapp-update" onclick="installUpdateNow()" class="btn btn-primary">Обновить сейчас</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ======================================================================
+       MODAL 4: УДАЛЕНИЕ ПО
+       ====================================================================== -->
+  <div id="modal-uninstall" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card" style="max-width:440px;">
+      <div class="modal-head">
+        <span class="modal-title" style="color:var(--accent-rose);">Полное удаление программы</span>
+        <button type="button" onclick="closeUninstallModal()" class="btn btn-ghost btn-sm">✕</button>
+      </div>
+      <div class="modal-body">
+        <p style="font-size:12.5px;">Вы действительно хотите полностью удалить zero-copy-agent и вернуть конфиги всех IDE к исходному состоянию?</p>
+        <label style="display:inline-flex;align-items:center;gap:8px;font-size:12px;cursor:pointer;">
+          <input type="checkbox" id="uninstall-keep-backups" />
+          <span>Сохранить резервные копии (~/.zero-copy-agent/backups)</span>
+        </label>
+      </div>
+      <div class="modal-foot">
+        <button type="button" onclick="closeUninstallModal()" class="btn btn-ghost">Отмена</button>
+        <button type="button" id="btn-confirm-uninstall" onclick="executeUninstall()" class="btn btn-danger">Удалить всё и закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast-container" id="toast-container"></div>
   <script src="/static/app.js"></script>
 </body>
 </html>

@@ -9,10 +9,14 @@ from typing import Dict, Any, Optional, List
 # Core dictionary mapping technical IDs to clean, human-readable display names
 DISPLAY_NAME_REGISTRY: Dict[str, str] = {
     # Gemini
-    "gemini-advanced": "Gemini Argon (Web)",
+    "gemini-4-hydrogen": "Gemini 4 Hydrogen",
     "gemini-4-neon": "Gemini 4 Neon (Deeper Analysis)",
-    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-4-argon": "Gemini 4 Argon",
+    "gemini-4-carbon": "Gemini 4 Carbon",
+    "gemini-3.8-flash": "Gemini 3.8 Flash",
     "gemini-2.5-pro": "Gemini 2.5 Pro",
+    "gemini-2.5-flash": "Gemini 2.5 Flash",
+    "gemini-advanced": "Gemini Argon (Web)",
     "gemini-pro": "Gemini Pro",
     
     # OpenAI

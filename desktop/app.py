@@ -6,6 +6,7 @@ Runs FastAPI/Uvicorn, WebView2 native desktop window, and System Tray in a singl
 import os
 import sys
 import socket
+import ctypes
 import logging
 import threading
 import time
@@ -132,14 +133,96 @@ def is_gui_supported() -> bool:
     return True
 
 
-def find_free_port(preferred: int = 8000) -> int:
-    """Checks preferred port; if occupied, finds next available port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex(("127.0.0.1", preferred)) != 0:
-            return preferred
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
+class SingleInstanceGuard:
+    """Prevents starting duplicate zero-copy-agent instances bound to the same port."""
+
+    def __init__(self, port: int = 8000):
+        self.port = int(port)
+        self._mutex_handle = None
+        self._lock_fh = None
+        from core.config import get_data_dir
+        self._lock_path = get_data_dir() / f"zca_{self.port}.lock"
+
+    def acquire(self):
+        """Returns (True, None) if acquired, or (False, reason) if another instance is active."""
+        # 1. Check Windows named Mutex first
+        if sys.platform == "win32":
+            try:
+                kernel32 = ctypes.windll.kernel32
+                mutex_name = f"Local\\ZeroCopyAgent_Port_{self.port}"
+                handle = kernel32.CreateMutexW(None, False, mutex_name)
+                last_err = kernel32.GetLastError()
+                if not handle:
+                    return False, f"Не удалось создать системный мьютекс для порта {self.port}"
+                if last_err == 183:  # ERROR_ALREADY_EXISTS
+                    kernel32.CloseHandle(handle)
+                    return False, f"Экземпляр zero-copy-agent уже запущен (порт {self.port})"
+                self._mutex_handle = handle
+            except Exception as e:
+                logging.debug(f"[SingleInstance] Windows mutex check skipped: {e}")
+
+        # 2. Cross-platform advisory file lock
+        try:
+            self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fh = open(self._lock_path, "a+", encoding="utf-8")
+            if sys.platform == "win32":
+                import msvcrt
+                fh.seek(0)
+                msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()))
+            fh.flush()
+            self._lock_fh = fh
+        except OSError:
+            self.release()
+            return False, f"Экземпляр zero-copy-agent уже удерживает lock-файл порта {self.port}"
+        except Exception as e:
+            logging.debug(f"[SingleInstance] File lock warning: {e}")
+
+        # 3. Verify target TCP port is not already actively bound
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.25)
+                if s.connect_ex(("127.0.0.1", self.port)) == 0:
+                    self.release()
+                    return False, f"Порт {self.port} уже занят активным процессом"
+        except Exception:
+            pass
+
+        return True, None
+
+    def release(self):
+        if self._lock_fh is not None:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+                    self._lock_fh.seek(0)
+                    msvcrt.locking(self._lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._lock_fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                self._lock_fh.close()
+            except Exception:
+                pass
+            self._lock_fh = None
+        if self._lock_path.exists():
+            try:
+                self._lock_path.unlink()
+            except Exception:
+                pass
+        if sys.platform == "win32" and self._mutex_handle is not None:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None
 
 
 
@@ -161,6 +244,9 @@ class ZeroCopyUnifiedApp:
         self.stop_event = threading.Event()
         self.is_running = True
         self._notified_tray_hide = False
+        self._instance_guard = None
+        self._restarting = False
+        self._restart_lock = threading.Lock()
 
     def copy_to_clipboard(self, text: str) -> bool:
         """Copies text to system clipboard."""
@@ -170,10 +256,10 @@ class ZeroCopyUnifiedApp:
             return True
         except ImportError:
             if sys.platform == "win32":
-                subprocess.run(f"echo {text}|clip", shell=True)
+                subprocess.run(["clip"], input=text.encode("utf-8"), check=False)
                 return True
             elif sys.platform == "darwin":
-                subprocess.run("pbcopy", input=text.encode(), check=False)
+                subprocess.run(["pbcopy"], input=text.encode(), check=False)
                 return True
             elif sys.platform.startswith("linux"):
                 try:
@@ -207,6 +293,7 @@ class ZeroCopyUnifiedApp:
             use_colors=False
         )
         self.uvicorn_server = uvicorn.Server(uv_config)
+        app.state.uvicorn_server = self.uvicorn_server
 
         def run_server():
             logging.info(f"Starting API server on http://{self.client_host}:{self.port}")
@@ -283,16 +370,18 @@ class ZeroCopyUnifiedApp:
             self.notify_tray(f"Ошибка настройки: {e}", title="zero-copy-agent IDE")
 
     def stop(self, icon=None, item=None):
-        """Cleanly terminates the application."""
+        """Cleanly terminates the application, waiting for Uvicorn lifespan shutdown."""
         if not self.is_running:
             return
-        import traceback
-        logging.info("Stopping zero-copy-agent application... Call stack:\n%s", "".join(traceback.format_stack()))
+        logging.info("Stopping zero-copy-agent application gracefully...")
         self.is_running = False
         self.stop_event.set()
 
         if self.uvicorn_server:
             self.uvicorn_server.should_exit = True
+        if self.server_thread and self.server_thread.is_alive() and threading.current_thread() is not self.server_thread:
+            self.server_thread.join(timeout=4.5)
+
         if self.tray_icon:
             try:
                 self.tray_icon.stop()
@@ -303,12 +392,107 @@ class ZeroCopyUnifiedApp:
                 self.window.destroy()
             except Exception:
                 pass
-        # Force terminate process cleanly on Windows
-        import os
+        if self._instance_guard is not None:
+            try:
+                self._instance_guard.release()
+            except Exception:
+                pass
+        if threading.current_thread() is threading.main_thread():
+            sys.exit(0)
         os._exit(0)
 
+    def _is_server_alive(self) -> bool:
+        """Checks whether local Uvicorn server is active and port is accepting connections."""
+        if not self.is_running or self._restarting:
+            return False
+        if self.uvicorn_server and getattr(self.uvicorn_server, "should_exit", False):
+            return False
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                s.settimeout(0.15)
+                return s.connect_ex((self.client_host, self.port)) == 0
+        except Exception:
+            return False
+
+    def _get_tray_server_status_text(self, item=None) -> str:
+        """Dynamic status label evaluated by pystray when opening tray menu."""
+        if self._restarting:
+            return "Статус: Перезапуск сервера..."
+        if self._is_server_alive():
+            return f"Статус: Сервер работает (:{self.port})"
+        return "Статус: Сервер остановлен"
+
+    def _refresh_tray_menu(self):
+        """Triggers pystray to re-evaluate dynamic menu labels."""
+        if self.tray_icon and hasattr(self.tray_icon, "update_menu"):
+            try:
+                self.tray_icon.update_menu()
+            except Exception:
+                pass
+
+    def restart_server(self, icon=None, item=None):
+        """Gracefully restarts local FastAPI/Uvicorn server on the same port without socket hangs."""
+        def _do_restart():
+            if not self._restart_lock.acquire(blocking=False):
+                return
+            try:
+                logging.info(f"Restarting local server on {self.client_host}:{self.port}...")
+                self._restarting = True
+                self._refresh_tray_menu()
+
+                if self.uvicorn_server:
+                    self.uvicorn_server.should_exit = True
+                if self.server_thread and self.server_thread.is_alive() and threading.current_thread() is not self.server_thread:
+                    self.server_thread.join(timeout=5.0)
+
+                # Wait briefly until TCP socket is released before rebinding
+                release_deadline = time.time() + 3.0
+                while time.time() < release_deadline:
+                    try:
+                        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                            s.settimeout(0.15)
+                            if s.connect_ex((self.client_host, self.port)) != 0:
+                                break
+                    except Exception:
+                        break
+                    time.sleep(0.1)
+
+                self.start_api_server()
+                if self.window is not None:
+                    try:
+                        from main import app as fastapi_app
+                        fastapi_app.state.desktop_window = self.window
+                    except Exception:
+                        pass
+
+                ready_deadline = time.time() + 10.0
+                ready = False
+                while time.time() < ready_deadline:
+                    try:
+                        with socket.create_connection((self.client_host, self.port), timeout=0.3):
+                            ready = True
+                            break
+                    except (OSError, ConnectionRefusedError):
+                        time.sleep(0.08)
+
+                self._restarting = False
+                self._refresh_tray_menu()
+                if ready:
+                    self.notify_tray(f"Сервер перезапущен на порту {self.port}", title="zero-copy-agent")
+                else:
+                    self.notify_tray("Сервер перезапущен, но порт отвечает с задержкой", title="zero-copy-agent")
+            except Exception as e:
+                self._restarting = False
+                self._refresh_tray_menu()
+                logging.exception(f"Failed to restart server: {e}")
+                self.notify_tray(f"Ошибка перезапуска сервера: {e}", title="zero-copy-agent")
+            finally:
+                self._restart_lock.release()
+
+        threading.Thread(target=_do_restart, daemon=True).start()
+
     def setup_tray(self):
-        """Builds system tray icon and menu."""
+        """Builds system tray icon and minimal menu."""
         if not HAS_PYSTRAY:
             return None
 
@@ -319,29 +503,12 @@ class ZeroCopyUnifiedApp:
         except Exception:
             image = create_default_icon(64)
 
-        def _copy_api(icon=None, item=None):
-            self.copy_to_clipboard(self.api_url)
-            logging.info(f"Copied API URL to clipboard: {self.api_url}")
-            self.notify_tray(f"Скопировано: {self.api_url}", title="zero-copy-agent API")
-
-        def _copy_mcp(icon=None, item=None):
-            self.copy_to_clipboard(self.mcp_url)
-            logging.info(f"Copied MCP URL to clipboard: {self.mcp_url}")
-            self.notify_tray(f"Скопировано: {self.mcp_url}", title="zero-copy-agent MCP")
-
         menu = pystray.Menu(
             pystray.MenuItem("Открыть zero-copy-agent", self.show_window, default=True),
-            pystray.MenuItem(f"Статус: Порт {self.port} активен", lambda icon, item: None, enabled=False),
+            pystray.MenuItem(self._get_tray_server_status_text, lambda icon, item: None, enabled=False),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Скопировать API URL (Cursor/IDE)", _copy_api),
-            pystray.MenuItem("Скопировать MCP URL (Antigravity)", _copy_mcp),
-            pystray.MenuItem("Настроить все IDE (1 клик)", lambda icon, item: self.auto_setup_ides()),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Войти в Gemini", lambda icon, item: self.open_browser_auth("gemini")),
-            pystray.MenuItem("Войти в ChatGPT", lambda icon, item: self.open_browser_auth("chatgpt")),
-            pystray.MenuItem("Войти в Claude", lambda icon, item: self.open_browser_auth("claude")),
-            pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Выход", self.stop)
+            pystray.MenuItem("Перезапустить сервер", self.restart_server),
+            pystray.MenuItem("Выход", self.stop),
         )
 
         self.tray_icon = pystray.Icon(
@@ -354,6 +521,19 @@ class ZeroCopyUnifiedApp:
 
     def run(self, force_cli: bool = False):
         """Main application lifecycle."""
+        guard = SingleInstanceGuard(port=self.port)
+        acquired, reason = guard.acquire()
+        if not acquired:
+            logging.error(f"[SingleInstance] Startup aborted: {reason}")
+            print(f"[ERROR] {reason}")
+            if not force_cli and sys.platform == "win32":
+                try:
+                    ctypes.windll.user32.MessageBoxW(0, reason, "zero-copy-agent", 0x30)
+                except Exception:
+                    pass
+            sys.exit(1)
+        self._instance_guard = guard
+
         # 1. Start background API
         self.start_api_server()
 

@@ -1,13 +1,19 @@
 import time
 from typing import List, Optional, Union, Dict, Any
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
 class ChatMessage(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     role: str
-    content: str
+    content: Optional[Union[str, List[Dict[str, Any]], Any]] = None
     name: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
+    tool_call_id: Optional[str] = None
 
 class ChatCompletionRequest(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
     model: str = "gemini-advanced"
     messages: List[ChatMessage]
     temperature: Optional[float] = 0.7
@@ -15,6 +21,7 @@ class ChatCompletionRequest(BaseModel):
     n: Optional[int] = 1
     stream: Optional[bool] = False
     max_tokens: Optional[int] = None
+    max_completion_tokens: Optional[int] = None
     presence_penalty: Optional[float] = 0.0
     frequency_penalty: Optional[float] = 0.0
     user: Optional[str] = None
@@ -22,12 +29,30 @@ class ChatCompletionRequest(BaseModel):
     tools: Optional[List[Dict[str, Any]]] = None
     tool_choice: Optional[Union[str, Dict[str, Any]]] = None
     functions: Optional[List[Dict[str, Any]]] = None
+    parallel_tool_calls: Optional[bool] = None
+    stop: Optional[Union[str, List[str]]] = None
+    stream_options: Optional[Dict[str, Any]] = None
 
 class AddKeyRequest(BaseModel):
-    provider: str
-    api_key: str
+    provider: Optional[str] = None
+    name: Optional[str] = None
+    id: Optional[str] = None
+    protocol: Optional[str] = None  # "openai_compatible" | "anthropic" | "gemini" | "gemini_web_cookies"
+    api_key: str = ""
+    secure_1psid: Optional[str] = None
+    secure_1psidts: Optional[str] = None
     alias: Optional[str] = None
     base_url: Optional[str] = None
+    proxy: Optional[str] = "auto"
+    models: Optional[List[str]] = None
+
+class ProbeProviderRequest(BaseModel):
+    provider: Optional[str] = None
+    name: Optional[str] = None
+    protocol: str = "openai_compatible"
+    api_key: str = ""
+    base_url: Optional[str] = None
+    proxy: Optional[str] = "auto"
     models: Optional[List[str]] = None
 
 class PlaygroundRequest(BaseModel):
@@ -36,7 +61,8 @@ class PlaygroundRequest(BaseModel):
 
 class ChoiceMessage(BaseModel):
     role: str = "assistant"
-    content: str
+    content: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
 
 class Choice(BaseModel):
     index: int = 0
@@ -46,6 +72,7 @@ class Choice(BaseModel):
 class DeltaMessage(BaseModel):
     role: Optional[str] = None
     content: Optional[str] = None
+    tool_calls: Optional[List[Dict[str, Any]]] = None
 
 class StreamChoice(BaseModel):
     index: int = 0

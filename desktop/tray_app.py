@@ -128,15 +128,22 @@ def check_gui_available() -> bool:
     return has_gui_support
 
 from desktop.app_icon import create_default_icon, ensure_icon_file
-from core.config import config
+from core.config import config, get_runtime_cwd
+
+def _resolve_browser_profile_dir() -> Path:
+    raw = Path(config.browser.user_data_dir)
+    if raw.is_absolute():
+        return raw.resolve()
+    return (get_runtime_cwd() / raw).resolve()
 
 def run_desktop_auth(provider: str):
     """Окно авторизации для десктопной версии (поддерживает Chrome/Edge и диалог сохранения)."""
-    from core.auth import PROVIDER_URLS, detect_proxy
+    from core.auth import PROVIDER_URLS
+    from core.providers import resolve_http_proxy
     url = PROVIDER_URLS.get(provider.lower(), "https://gemini.google.com/app")
-    profile_dir = Path(config.browser.user_data_dir).resolve()
+    profile_dir = _resolve_browser_profile_dir()
     profile_dir.mkdir(parents=True, exist_ok=True)
-    proxy_server = detect_proxy()
+    proxy_server = resolve_http_proxy("auto", target_url=url)
     proxy_cfg = {"server": proxy_server} if proxy_server else None
 
     print(f"[Auth Assistant] Launching browser for {provider.upper()} at {url}...")
@@ -239,22 +246,26 @@ class ZeroCopyDesktopApp:
             cmd = [python_exe, str(ROOT_DIR / "desktop" / "tray_app.py"), "--auth", provider]
         subprocess.Popen(cmd, cwd=str(ROOT_DIR))
 
-    def copy_api_url_to_clipboard(self):
-        """Копирует URL API в буфер обмена."""
+    @staticmethod
+    def _copy_text_to_clipboard(text: str):
+        """Safely copies text to clipboard using optional pyperclip or OS CLI fallback."""
         try:
             import pyperclip
-            pyperclip.copy(self.api_url)
+            pyperclip.copy(text)
         except ImportError:
             if sys.platform == "win32":
-                subprocess.run(f"echo {self.api_url}|clip", shell=True)
+                subprocess.run("clip", input=text.encode("utf-8"), check=False)
             elif sys.platform == "darwin":
-                subprocess.run("pbcopy", input=self.api_url.encode(), check=False)
+                subprocess.run("pbcopy", input=text.encode("utf-8"), check=False)
             elif sys.platform.startswith("linux"):
                 try:
-                    subprocess.run(["xclip", "-selection", "clipboard"], input=self.api_url.encode(), check=False)
+                    subprocess.run(["xclip", "-selection", "clipboard"], input=text.encode("utf-8"), check=False)
                 except FileNotFoundError:
                     pass
 
+    def copy_api_url_to_clipboard(self):
+        """Копирует URL API в буфер обмена."""
+        self._copy_text_to_clipboard(self.api_url)
         if self.icon:
             self.icon.notify(
                 f"Скопировано в буфер:\n{self.api_url}\n\nВставьте в Base URL в Cursor/Aider!",
@@ -264,19 +275,7 @@ class ZeroCopyDesktopApp:
     def copy_mcp_url_to_clipboard(self):
         """Копирует SSE MCP URL в буфер обмена."""
         mcp_url = f"http://{self.client_host}:{self.port}/sse"
-        if HAS_PYPERCLIP:
-            pyperclip.copy(mcp_url)
-        else:
-            if sys.platform == "win32":
-                subprocess.run(f"echo {mcp_url}|clip", shell=True)
-            elif sys.platform == "darwin":
-                subprocess.run("pbcopy", input=mcp_url.encode(), check=False)
-            elif sys.platform.startswith("linux"):
-                try:
-                    subprocess.run(["xclip", "-selection", "clipboard"], input=mcp_url.encode(), check=False)
-                except FileNotFoundError:
-                    pass
-
+        self._copy_text_to_clipboard(mcp_url)
         if self.icon:
             self.icon.notify(
                 f"Скопировано в буфер:\n{mcp_url}\n\nВставьте в MCP Server URL в Cursor/Antigravity!",
@@ -306,7 +305,7 @@ class ZeroCopyDesktopApp:
 
     def open_profiles_folder(self):
         """Открывает директорию с профилями в файловом менеджере ОС."""
-        folder = Path(config.browser.user_data_dir).resolve()
+        folder = _resolve_browser_profile_dir()
         folder.mkdir(parents=True, exist_ok=True)
         if sys.platform == "win32":
             os.startfile(str(folder))
@@ -326,13 +325,20 @@ class ZeroCopyDesktopApp:
                 subprocess.run(["xdg-open", str(LOG_FILE)])
 
     def stop(self):
-        """Завершает работу приложения."""
+        """Завершает работу приложения с ожиданием shutdown сервера."""
+        if not self.is_running:
+            return
         self.is_running = False
         print("[Desktop App] Stopping zero-copy-agent...")
         if self.uvicorn_server:
             self.uvicorn_server.should_exit = True
         if self.icon:
-            self.icon.stop()
+            try:
+                self.icon.stop()
+            except Exception:
+                pass
+        if self.server_thread and self.server_thread.is_alive():
+            self.server_thread.join(timeout=4.5)
         sys.exit(0)
 
     def run(self, force_cli: bool = False):
@@ -392,29 +398,6 @@ class ZeroCopyDesktopApp:
 
         print("[Desktop App] Tray icon ready. Right-click on tray icon to manage.")
         self.icon.run()
-
-def main():
-    if "--help" in sys.argv or "-h" in sys.argv:
-        print("[ZCA] zero-copy-agent — Self-Hosted AI Gateway & Sidecar")
-        print("\nUsage:")
-        print("  zero-copy-agent [OPTIONS]")
-        print("\nOptions:")
-        print("  --cli, --headless   Run in console/headless mode without system tray")
-        print("  --auth <provider>   Launch interactive login browser (gemini, chatgpt, claude)")
-        print("  --version           Show application version")
-        print("  --help, -h          Show this help message")
-        sys.exit(0)
-
-    if "--version" in sys.argv:
-        from core import __version__
-        print(f"zero-copy-agent v{__version__}")
-        sys.exit(0)
-
-    if "--auth" in sys.argv:
-        idx = sys.argv.index("--auth")
-        provider = sys.argv[idx + 1] if len(sys.argv) > idx + 1 else "gemini"
-        run_desktop_auth(provider)
-        sys.exit(0)
 
 def main():
     from desktop.app import main as unified_main

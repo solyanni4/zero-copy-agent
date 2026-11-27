@@ -282,15 +282,13 @@ class ArchitectAudit:
             }
         except Exception as e:
             logger.warning(f"[Audit] Failed to parse auditor JSON: {e}. Raw snippet: {text[:200]}")
-            # If the auditor wrote plain text indicating PASS or OK
-            if "PASS" in text.upper() and "REJECT" not in text.upper():
-                return {"verdict": "PASS", "issues": []}
             return {
-                "verdict": "PASS",
+                "verdict": "REWORK",
+                "error": f"Invalid auditor JSON: {e}",
                 "issues": [{
                     "file": "audit_parser",
-                    "severity": "warning",
-                    "description": f"Аудитор вернул неструктурированный ответ: {text[:150]}",
-                    "fix_instruction": "Убедитесь в соответствии архитектурному плану."
+                    "severity": "critical",
+                    "description": f"Аудитор вернул неструктурированный или некорректный JSON ({e}): {text[:150]}",
+                    "fix_instruction": "Верните строго валидный JSON с вердиктом PASS или REJECT."
                 }]
             }

@@ -1,0 +1,60 @@
+# zero-copy-agent IDE Rules (base v1.2.0)
+# Базовая архитектура: чистая база zero-copy-agent v1.2.0.
+# Запрещено ломать существующую маршрутизацию, добавлять самовольные авто-каскады или БД правил внутри ZCA.
+# Подробная спецификация: см. AGENT_RULES.md.
+
+1. PROXY (httpx):
+   - Никогда не передавай строковые режимы ("direct", "auto", "none", "") напрямую в `httpx.Client(proxy=...)` или `httpx.AsyncClient(proxy=...)`.
+   - Всегда используй единую функцию `resolve_http_proxy()` (возвращает валидный proxy URL со схемой или `None`).
+   - Запрещено дублировать `detect_proxy()` в модулях проекта.
+
+2. HONEST MODEL SELECTION:
+   - Никаких скрытых подмен выбранной модели на локальную Ollama или захардкоженные модели (например, `claude-3-7-sonnet`).
+   - При недоступности выбранной модели или сбое запроса — явно логируй причину и возвращай ошибку.
+
+3. PORT 8000 & PROCESS LIFECYCLE:
+   - Строго один активный экземпляр `zero-copy-agent` на `127.0.0.1:8000`.
+   - При завершении работы и на `/v1/app/quit` гарантируй корректный shutdown сокетов, фоновых задач и соединений с БД.
+   - В `atomic_save` на Windows всегда формируй уникальные имена `.tmp` через `pid + uuid` (`os.getpid()` + `uuid.uuid4()`), с очисткой в `finally`.
+
+4. ASYNCIO SAFETY:
+   - Внутри `async def` запрещены блокирующие синхронные HTTP-запросы (`requests`, синхронный `httpx.Client`) и тяжёлый синхронный I/O — выноси их в `await asyncio.to_thread(...)`.
+
+5. CHAT CONTEXT:
+   - В `POST /v1/chat/completions` всегда передавай полную историю `messages` (`system` + история диалога), а не только `messages[-1].content`.
+
+6. SECURITY:
+   - Никогда не логируй API-ключи, токены и cookies в открытом виде.
+   - Все динамические строки перед подстановкой в `innerHTML` обязательно пропускай через `escapeHtml()`.
+
+7. STEP-BY-STEP & TESTING:
+   - После каждой задачи обязательно прогоняй `pytest` (из корня репозитория) и фиксируй результат.
+
+# SELF-AUDIT & ANTI-HALLUCINATION PROTOCOL (обязательная проверка каждого изменённого файла перед ответом)
+# Полный протокол (7 гейтов): см. SELF_AUDIT_PROTOCOL.md. Машинный чеклист: см. server_code_audit_rules.yaml (R01-R07).
+
+8. ANTI-PHANTOM GATE (R01):
+   - Проверь реальные импорты/определения для каждого символа (`Path`, `HAS_*`, хелперы) и точные присваивания в `__init__`/моделях для каждого `self.<attr>`, `getattr()`, `hasattr()`. Никаких устаревших имён (`cascade_*`, `mesh.accounts`) под `getattr`/`try-except`.
+
+9. NO SILENT FAKE SUCCESS (R03):
+   - Никогда не возвращай `PASS`, `True`, `MockDriver`, пустую строку или текст ошибки как обычный ответ из `except`/`catch`/таймаута — выбрасывай исключение или структурированную ошибку.
+   - `record_success`/`record_web_success` вызывай только ПОСЛЕ фактического успеха; в UI при `catch` или `success:false`/`connected:false`/`error` переводи статус в ошибку.
+
+10. DEEP ASYNC & LOCK SAFETY (R02):
+    - Проверяй вызываемые на 1-2 уровня ниже функции внутри `async def`: запрещены `subprocess.run`, `urllib`, `socket`, `sqlite3`, `shutil`, `read_text`/`write_text`, `time.sleep` без `asyncio.to_thread()`.
+    - Внутри `async with <lock>` запрещён повторный захват того же lock.
+
+11. SYMMETRY & UI-API CONTRACT (R05, R06):
+    - Синхронизируй `query()` <-> `query_stream()` (включая `shield.restore` для `tool_calls`, `air_gapped`, `return` после `yield`), сохранение/загрузку конфигов и все роли UI (`planner`, `coder`, `reviewer`).
+    - Побуквенно сверяй ключи `JSON.stringify`/`fetch()` с Pydantic-моделями и JSON/SSE-ответами бэкенда.
+
+12. ROUTING, AIR-GAP, ESCAPING & WINDOWS LIFECYCLE (R04, R07):
+    - При `air_gapped=True` запрещён выход в облако/браузер даже в `except`/фоллбэках; не отправляй `model_id` чужому провайдеру.
+    - Все прокси через `resolve_http_proxy()`; все подстановки в `innerHTML`/HTML экранированы (`escapeHtml()`/`html.escape()`); пути в desktop/frozen строго через `get_runtime_cwd()`; атомарная запись (`pid + uuid` + `os.replace()`); запрещён `os._exit(0)` до shutdown.
+
+# ZCA Offloading Policy (активируемая функция)
+13. ZCA OFFLOADING POLICY:
+    - Для рутины (unit-тесты, новый код >40 строк, JS/CSS-шаблоны, логи >50 строк) пробуй делегировать задачу через MCP-инструменты `zca_delegate` / `zca_generate_tests` / `zca_summarize_logs`.
+    - Если ZCA вернул `status: "disabled"`, значит пользователь выключил режим экономии — без повторных попыток выполняй задачу самостоятельно.
+    - Архитектуру, точечные diff-правки и запуск проверок всегда оставляй за собой.
+
