@@ -5,6 +5,8 @@ Enables Google Antigravity, Cursor IDE, Claude Desktop, and Cline to call zero-c
 """
 import asyncio
 import json
+import os
+import time
 import uuid
 import logging
 from typing import Dict, Any, Optional
@@ -22,6 +24,12 @@ mcp_router = APIRouter(tags=["mcp"])
 
 # Active SSE client sessions: session_id -> asyncio.Queue
 active_sessions: Dict[str, asyncio.Queue] = {}
+
+# Asynchronous cascade jobs: job_id -> state dict
+_cascade_jobs: Dict[str, Dict[str, Any]] = {}
+
+# Asynchronous autonomous pipeline jobs: job_id -> state dict
+_pipeline_jobs: Dict[str, Dict[str, Any]] = {}
 
 # Reference to the orchestrator instance (injected from main.py)
 _orchestrator = None
@@ -44,6 +52,66 @@ TOOLS_MANIFEST = [
                 }
             },
             "required": ["task"]
+        }
+    },
+    {
+        "name": "start_cascade",
+        "description": "Запускает каскад 'Архитектор' асинхронно в фоне и сразу возвращает job_id, чтобы избежать таймаутов MCP-клиента на тяжёлых задачах с локальной GPU.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Описание архитектурной задачи для фонового каскада."
+                }
+            },
+            "required": ["task"]
+        }
+    },
+    {
+        "name": "get_cascade_status",
+        "description": "Возвращает текущий статус, этап и итоговый результат фонового каскада по job_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Идентификатор задачи, возвращённый start_cascade."
+                }
+            },
+            "required": ["job_id"]
+        }
+    },
+    {
+        "name": "start_autonomous_pipeline",
+        "description": "Запускает автономный иерархический конвейер разработки (сжатие ТЗ, динамические роли, лестница эскалации tier_0..tier_3, Hard Gate, CDP-проверка, WebSearch и приёмка Архитектора) в фоне и сразу возвращает job_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Описание задачи разработки."
+                },
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Рабочая директория проекта для записи файлов."
+                }
+            },
+            "required": ["task", "workspace_dir"]
+        }
+    },
+    {
+        "name": "get_pipeline_status",
+        "description": "Возвращает статус (running | approved | failed), текущий шаг/тир, последние события лога и финальный результат автономного конвейера по job_id.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Идентификатор задачи, возвращённый start_autonomous_pipeline."
+                }
+            },
+            "required": ["job_id"]
         }
     },
     {
@@ -301,7 +369,8 @@ async def _resolve_offload_model_async(orchestrator_obj: Any, profile: str) -> s
         return f"ollama/{chosen}"
     if prof == "smart":
         return "gemini-4-neon"
-    return "gemini-3.5-flash-lite"
+    active_m = str(getattr(orchestrator_obj, "active_model", "") or "").strip()
+    return active_m or "gemini-4-neon"
 
 
 def _resolve_offload_model(orchestrator_obj: Any, profile: str) -> str:
@@ -315,7 +384,8 @@ def _resolve_offload_model(orchestrator_obj: Any, profile: str) -> str:
         return f"ollama/{chosen}"
     if prof == "smart":
         return "gemini-4-neon"
-    return "gemini-3.5-flash-lite"
+    active_m = str(getattr(orchestrator_obj, "active_model", "") or "").strip()
+    return active_m or "gemini-4-neon"
 
 
 async def _run_offload_query(
@@ -338,7 +408,7 @@ async def _run_offload_query(
     try:
         res = await asyncio.wait_for(
             _orchestrator.query(prompt, target_model, req_id=mcp_req_id),
-            timeout=180.0,
+            timeout=360.0,
         )
         if activity_tracker.is_request_active(mcp_req_id):
             activity_tracker.log_event(
@@ -353,16 +423,16 @@ async def _run_offload_query(
             )
         return res
     except asyncio.TimeoutError:
-        logger.error(f"[MCP] Timeout executing tool '{tool_name}' after 180s")
+        logger.error(f"[MCP] Timeout executing tool '{tool_name}' after 360s")
         activity_tracker.log_event(
             req_id=mcp_req_id,
             status="error",
             source="MCP",
             action=action_name,
             requested_model=target_model,
-            error="Timeout after 180s",
+            error="Timeout after 360s",
         )
-        return f"[TIMEOUT] Превышено время ожидания инструмента '{tool_name}' (180s)."
+        return f"[TIMEOUT] Превышено время ожидания инструмента '{tool_name}' (360s)."
     except Exception as exc:
         if activity_tracker.is_request_active(mcp_req_id):
             activity_tracker.log_event(
@@ -376,7 +446,136 @@ async def _run_offload_query(
         raise
 
 
-async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
+async def _run_with_mcp_progress(
+    coro,
+    tool_name: str,
+    session_id: Optional[str] = None,
+    progress_token: Optional[Any] = None,
+    timeout_s: float = 600.0,
+    interval_s: float = 10.0,
+):
+    """Runs a long MCP coroutine while emitting periodic notifications/progress keep-alives."""
+    started = time.monotonic()
+    token = progress_token if progress_token is not None else f"zca-{tool_name}"
+    stop_evt = asyncio.Event()
+
+    async def _keepalive_loop():
+        tick = 0
+        while not stop_evt.is_set():
+            try:
+                await asyncio.wait_for(stop_evt.wait(), timeout=interval_s)
+                break
+            except asyncio.TimeoutError:
+                pass
+            tick += 1
+            elapsed = int(time.monotonic() - started)
+            live = activity_tracker.get_state() or {}
+            stage = live.get("action") or tool_name
+            model = live.get("actual_model") or live.get("requested_model") or ""
+            msg = f"[{elapsed}s] {stage}" + (f" ({model})" if model else "")
+            logger.info(f"[MCP Progress] {tool_name}: {msg}")
+            if session_id and session_id in active_sessions:
+                notif = {
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": token,
+                        "progress": min(99, tick * 10),
+                        "total": 100,
+                        "message": msg,
+                    },
+                }
+                await active_sessions[session_id].put(notif)
+
+    hb_task = asyncio.create_task(_keepalive_loop())
+    try:
+        return await asyncio.wait_for(coro, timeout=timeout_s)
+    finally:
+        stop_evt.set()
+        hb_task.cancel()
+        try:
+            await hb_task
+        except asyncio.CancelledError:
+            pass
+
+
+async def _run_cascade_job(job_id: str, task: str) -> None:
+    """Executes an asynchronous cascade_architect job in the background."""
+    job = _cascade_jobs.get(job_id)
+    if not job:
+        return
+    timeout_s = float(os.getenv("ZCA_CASCADE_TIMEOUT_S", "600"))
+    try:
+        job["stage"] = "running_cascade"
+        job["updated_at"] = time.time()
+        res = await asyncio.wait_for(
+            _orchestrator.query(task, "cascade:architect", req_id=job_id),
+            timeout=timeout_s,
+        )
+        job["status"] = "done"
+        job["stage"] = "completed"
+        job["result"] = res
+        job["updated_at"] = time.time()
+        if activity_tracker.is_request_active(job_id):
+            activity_tracker.log_event(
+                req_id=job_id, status="done", source="MCP",
+                action="mcp.start_cascade", requested_model="cascade:architect",
+                actual_model="cascade:architect", provider="mcp", channel="MCP",
+            )
+    except asyncio.TimeoutError:
+        job["status"] = "error"
+        job["stage"] = "timeout"
+        job["error"] = f"Timeout after {int(timeout_s)}s"
+        job["updated_at"] = time.time()
+        logger.error(f"[MCP] Async cascade job '{job_id}' timed out after {int(timeout_s)}s")
+    except Exception as exc:
+        job["status"] = "error"
+        job["stage"] = "failed"
+        job["error"] = str(exc)
+        job["updated_at"] = time.time()
+        logger.error(f"[MCP] Async cascade job '{job_id}' failed: {exc}")
+
+
+async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: str) -> None:
+    """Executes AutonomousPipeline in the background and tracks step/tier/logs."""
+    from core.pipeline import AutonomousPipeline
+
+    job = _pipeline_jobs.get(job_id)
+    if not job:
+        return
+
+    def _on_status(evt: Dict[str, Any]) -> None:
+        job["step"] = evt.get("step", job.get("step"))
+        job["tier"] = evt.get("tier", job.get("tier", 0))
+        job["module"] = evt.get("module", "")
+        msg = evt.get("message") or ""
+        if msg:
+            logs = job.setdefault("logs", [])
+            logs.append(f"[{job['step']}|tier_{job['tier']}] {msg}")
+            if len(logs) > 30:
+                del logs[:-30]
+        job["updated_at"] = time.time()
+
+    try:
+        pipe = AutonomousPipeline(_orchestrator, status_cb=_on_status)
+        res = await pipe.run(task=task, workspace_dir=workspace_dir, req_id=job_id)
+        job["status"] = res.get("status", "approved")
+        job["result"] = res
+        job["updated_at"] = time.time()
+    except Exception as exc:
+        job["status"] = "failed"
+        job["error"] = str(exc)
+        job["logs"].append(f"[failed] {exc}")
+        job["updated_at"] = time.time()
+        logger.error(f"[MCP] Autonomous pipeline job '{job_id}' failed: {exc}")
+
+
+async def execute_tool(
+    name: str,
+    arguments: Optional[Dict[str, Any]],
+    session_id: Optional[str] = None,
+    progress_token: Optional[Any] = None,
+) -> str:
     """Executes the requested tool and returns the text response."""
     global _orchestrator
     if not _orchestrator:
@@ -385,7 +584,102 @@ async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
     arguments = arguments or {}
     mcp_req_id = f"mcp-{uuid.uuid4().hex[:8]}"
 
-    if name == "cascade_architect":
+    if name == "start_cascade":
+        task = arguments.get("task", "")
+        if not task:
+            return json.dumps({"status": "error", "error": "Параметр 'task' обязателен."}, ensure_ascii=False)
+        job_id = f"job-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        _cascade_jobs[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "stage": "queued",
+            "started_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+        }
+        activity_tracker.log_event(
+            req_id=job_id, status="started", source="MCP",
+            action="mcp.start_cascade", requested_model="cascade:architect",
+        )
+        asyncio.create_task(_run_cascade_job(job_id, task))
+        return json.dumps(
+            {
+                "job_id": job_id,
+                "status": "running",
+                "message": "Каскад запущен в фоне. Проверяйте прогресс через get_cascade_status.",
+            },
+            ensure_ascii=False,
+        )
+
+    elif name == "get_cascade_status":
+        job_id = str(arguments.get("job_id") or "").strip()
+        job = _cascade_jobs.get(job_id)
+        if not job:
+            return json.dumps(
+                {"job_id": job_id, "status": "not_found", "error": f"Задача '{job_id}' не найдена."},
+                ensure_ascii=False,
+            )
+        live = activity_tracker.get_state() or {}
+        elapsed_s = round(time.time() - float(job["started_at"]), 1)
+        payload = {
+            "job_id": job["job_id"],
+            "status": job["status"],
+            "stage": live.get("action") if job["status"] == "running" and live.get("active") else job["stage"],
+            "active_model": live.get("actual_model") or live.get("requested_model") if job["status"] == "running" else None,
+            "elapsed_s": elapsed_s,
+            "result": job["result"],
+            "error": job["error"],
+        }
+        return json.dumps(payload, ensure_ascii=False)
+
+    elif name == "start_autonomous_pipeline":
+        task = str(arguments.get("task") or "").strip()
+        workspace_dir = str(arguments.get("workspace_dir") or ".").strip()
+        if not task:
+            return json.dumps({"status": "error", "error": "Параметр 'task' обязателен."}, ensure_ascii=False)
+        job_id = f"pipe-{uuid.uuid4().hex[:8]}"
+        now = time.time()
+        _pipeline_jobs[job_id] = {
+            "job_id": job_id,
+            "status": "running",
+            "step": "queued",
+            "tier": 0,
+            "module": "",
+            "logs": ["[queued] Задача поставлена в очередь"],
+            "started_at": now,
+            "updated_at": now,
+            "result": None,
+            "error": None,
+        }
+        asyncio.create_task(_run_autonomous_pipeline_job(job_id, task, workspace_dir))
+        return json.dumps({"job_id": job_id, "status": "running"}, ensure_ascii=False)
+
+    elif name == "get_pipeline_status":
+        job_id = str(arguments.get("job_id") or "").strip()
+        job = _pipeline_jobs.get(job_id)
+        if not job:
+            return json.dumps(
+                {"job_id": job_id, "status": "not_found", "error": f"Задача '{job_id}' не найдена."},
+                ensure_ascii=False,
+            )
+        return json.dumps(
+            {
+                "job_id": job["job_id"],
+                "status": job["status"],
+                "step": job["step"],
+                "tier": job["tier"],
+                "module": job.get("module", ""),
+                "elapsed_s": round(time.time() - float(job["started_at"]), 1),
+                "recent_logs": job.get("logs", [])[-10:],
+                "result": job["result"],
+                "error": job["error"],
+            },
+            ensure_ascii=False,
+        )
+
+    elif name == "cascade_architect":
         task = arguments.get("task", "")
         if not task:
             return "Ошибка: параметр 'task' обязателен."
@@ -393,10 +687,15 @@ async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
             req_id=mcp_req_id, status="started", source="MCP",
             action="mcp.cascade_architect", requested_model="cascade:architect",
         )
+        cascade_timeout = float(os.getenv("ZCA_CASCADE_TIMEOUT_S", "600"))
         try:
-            res = await asyncio.wait_for(
+            res = await _run_with_mcp_progress(
                 _orchestrator.query(task, "cascade:architect", req_id=mcp_req_id),
-                timeout=180.0
+                tool_name=name,
+                session_id=session_id,
+                progress_token=progress_token,
+                timeout_s=cascade_timeout,
+                interval_s=10.0,
             )
             if activity_tracker.is_request_active(mcp_req_id):
                 activity_tracker.log_event(
@@ -406,13 +705,13 @@ async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
                 )
             return res
         except asyncio.TimeoutError:
-            logger.error(f"[MCP] Timeout executing tool '{name}' after 180s")
+            logger.error(f"[MCP] Timeout executing tool '{name}' after {int(cascade_timeout)}s")
             activity_tracker.log_event(
                 req_id=mcp_req_id, status="error", source="MCP",
                 action="mcp.cascade_architect", requested_model="cascade:architect",
-                error="Timeout after 180s",
+                error=f"Timeout after {int(cascade_timeout)}s",
             )
-            return "[TIMEOUT] Превышено время ожидания ответа инструмента 'cascade_architect' (таймаут 180 секунд). Попробуйте разбить задачу на части или уменьшить число итераций каскада."
+            return f"[TIMEOUT] Превышено время ожидания ответа инструмента 'cascade_architect' (таймаут {int(cascade_timeout)} секунд). Используйте start_cascade + get_cascade_status для фонового выполнения."
         except Exception as exc:
             if activity_tracker.is_request_active(mcp_req_id):
                 activity_tracker.log_event(
@@ -461,7 +760,7 @@ async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
         try:
             res = await asyncio.wait_for(
                 _orchestrator.query(prompt, target_model, req_id=mcp_req_id),
-                timeout=180.0
+                timeout=360.0
             )
             if activity_tracker.is_request_active(mcp_req_id):
                 activity_tracker.log_event(
@@ -471,13 +770,13 @@ async def execute_tool(name: str, arguments: Optional[Dict[str, Any]]) -> str:
                 )
             return res
         except asyncio.TimeoutError:
-            logger.error(f"[MCP] Timeout executing tool '{name}' after 180s")
+            logger.error(f"[MCP] Timeout executing tool '{name}' after 360s")
             activity_tracker.log_event(
                 req_id=mcp_req_id, status="error", source="MCP",
                 action="mcp.gemini_deep_analysis", requested_model=target_model,
-                error="Timeout after 180s",
+                error="Timeout after 360s",
             )
-            return "[TIMEOUT] Превышено время ожидания ответа инструмента 'gemini_deep_analysis' (таймаут 180 секунд). Попробуйте повторить запрос с более компактным промптом."
+            return "[TIMEOUT] Превышено время ожидания ответа инструмента 'gemini_deep_analysis' (таймаут 360 секунд). Попробуйте повторить запрос с более компактным промптом."
         except Exception as exc:
             if activity_tracker.is_request_active(mcp_req_id):
                 activity_tracker.log_event(
@@ -661,8 +960,15 @@ async def handle_jsonrpc(req: Dict[str, Any], session_id: Optional[str] = None) 
     elif method == "tools/call":
         tool_name = params.get("name")
         arguments = params.get("arguments") or {}
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        progress_token = meta.get("progressToken")
         try:
-            result_text = await execute_tool(tool_name, arguments)
+            result_text = await execute_tool(
+                tool_name,
+                arguments,
+                session_id=session_id,
+                progress_token=progress_token,
+            )
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

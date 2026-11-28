@@ -188,7 +188,12 @@ function switchView(viewId) {
   if (viewId === 'solutions') { fetchRealHistory(); renderSolutionsTab(); }
   if (viewId === 'dlp') { fetchDlpLogs(); runDlpBench(); }
   if (viewId === 'ide') fetchIdeIntegrations();
-  if (viewId === 'logs') renderFullLogsTable();
+  if (viewId === 'logs') {
+    renderFullLogsTable();
+    startLogsPolling();
+  } else {
+    stopLogsPolling();
+  }
 }
 
 async function minimizeAppWindow() {
@@ -1196,6 +1201,22 @@ function renderLiveActivityIndicator(live) {
   syncWorkflowCanvas();
 }
 
+let _expandedActivityErrors = new Set();
+
+function toggleActivityErrorDetail(rowKey) {
+  if (_expandedActivityErrors.has(rowKey)) {
+    _expandedActivityErrors.delete(rowKey);
+  } else {
+    _expandedActivityErrors.add(rowKey);
+  }
+  renderFullLogsTable();
+}
+
+function openErrorInTerminal() {
+  switchLogsMode('terminal');
+  setLogsFilter('error');
+}
+
 function renderFullLogsTable() {
   const countBadge = document.getElementById('nav-logs-count');
   if (countBadge) countBadge.textContent = String((state.activityEvents || []).length);
@@ -1206,20 +1227,35 @@ function renderFullLogsTable() {
     tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:var(--text-muted);padding:20px;">События ещё не зафиксированы</td></tr>';
     return;
   }
-  tbody.innerHTML = events.slice(0, 80).map(ev => {
+  tbody.innerHTML = events.slice(0, 80).map((ev, idx) => {
     const st = String(ev.status || 'info').toUpperCase();
-    const stCls = st === 'DONE' ? 'emerald' : st === 'ERROR' ? 'rose' : st === 'STREAMING' ? 'blue' : 'amber';
+    const isErr = st === 'ERROR';
+    const stCls = st === 'DONE' ? 'emerald' : isErr ? 'rose' : st === 'STREAMING' ? 'blue' : 'amber';
     const reqM = ev.requested_model || '—';
     const actM = ev.actual_target || ev.actual_model || ev.action || '—';
     const timing = [ev.ttft_ms != null ? `TTFT ${ev.ttft_ms}ms` : null, ev.duration_ms != null ? `${ev.duration_ms}ms` : null].filter(Boolean).join(' · ') || '—';
-    return `
-      <tr>
+    const rowKey = String(ev.req_id || ev.time || idx);
+    const errText = ev.error || ev.detail || '';
+    const isExpanded = isErr && _expandedActivityErrors.has(rowKey);
+    const rowHtml = `
+      <tr class="${isErr ? 'logs-error-row' : ''}" ${isErr ? `onclick="toggleActivityErrorDetail('${escapeHtml(rowKey)}')" title="Нажмите, чтобы раскрыть ошибку"` : ''}>
         <td style="font-family:var(--font-mono);color:var(--text-secondary);">${escapeHtml(ev.time || '')}</td>
         <td><span class="mini-badge blue">${escapeHtml(ev.source || 'API')}</span></td>
         <td style="font-family:var(--font-mono);">${escapeHtml(reqM)} → <strong>${escapeHtml(actM)}</strong></td>
         <td style="color:var(--text-secondary);">${escapeHtml(ev.channel || '—')}</td>
         <td style="font-family:var(--font-mono);">${escapeHtml(timing)}</td>
         <td><span class="mini-badge ${stCls}">${escapeHtml(st)}</span></td>
+      </tr>
+    `;
+    if (!isExpanded) return rowHtml;
+    return rowHtml + `
+      <tr>
+        <td colspan="6" style="padding:6px 12px 12px;">
+          <div class="logs-error-detail-box">
+            <span>${escapeHtml(errText || 'Подробности ошибки в терминале логов')}</span>
+            <button type="button" class="btn btn-sm btn-primary" onclick="event.stopPropagation(); openErrorInTerminal()">Открыть в терминале</button>
+          </div>
+        </td>
       </tr>
     `;
   }).join('');
@@ -1235,6 +1271,154 @@ async function clearActivityFeed() {
     renderFullLogsTable();
     renderMiniCharts();
   } catch (e) {}
+}
+
+let _logsPollTimer = null;
+let _logsFilter = 'all'; // 'all' | 'zca_server' | 'local_llm' | 'error'
+let _logsMode = 'terminal'; // 'terminal' | 'table'
+let _realtimeLogsCache = [];
+
+function switchLogsMode(mode) {
+  _logsMode = mode === 'table' ? 'table' : 'terminal';
+  const termPanel = document.getElementById('logs-panel-terminal');
+  const tablePanel = document.getElementById('logs-panel-table');
+  if (termPanel) termPanel.classList.toggle('hidden', _logsMode !== 'terminal');
+  if (tablePanel) tablePanel.classList.toggle('hidden', _logsMode !== 'table');
+  document.querySelectorAll('#logs-mode-switch [data-logs-mode]').forEach(btn => {
+    const active = btn.dataset.logsMode === _logsMode;
+    btn.classList.toggle('btn-primary', active);
+    btn.classList.toggle('btn-ghost', !active);
+  });
+  if (_logsMode === 'terminal') {
+    fetchRealtimeLogs();
+  } else {
+    renderFullLogsTable();
+  }
+}
+
+function setLogsFilter(mode) {
+  _logsFilter = mode || 'all';
+  document.querySelectorAll('#logs-filter-bar [data-log-filter]').forEach(btn => {
+    const active = btn.dataset.logFilter === _logsFilter;
+    btn.classList.toggle('btn-primary', active);
+    btn.classList.toggle('btn-ghost', !active);
+  });
+  fetchRealtimeLogs();
+}
+
+function startLogsPolling() {
+  fetchRealtimeLogs();
+  if (_logsPollTimer) clearInterval(_logsPollTimer);
+  _logsPollTimer = setInterval(() => {
+    if (state.activeView === 'logs') {
+      fetchRealtimeLogs();
+    } else {
+      stopLogsPolling();
+    }
+  }, 1500);
+}
+
+function stopLogsPolling() {
+  if (_logsPollTimer) {
+    clearInterval(_logsPollTimer);
+    _logsPollTimer = null;
+  }
+}
+
+async function fetchRealtimeLogs() {
+  const source = (_logsFilter === 'zca_server' || _logsFilter === 'local_llm') ? _logsFilter : 'all';
+  const level = _logsFilter === 'error' ? 'error' : 'all';
+  try {
+    const res = await fetch(`/api/logs?source=${encodeURIComponent(source)}&level=${encodeURIComponent(level)}&limit=300`);
+    if (!res.ok) return;
+    const data = await res.json();
+    _realtimeLogsCache = Array.isArray(data.logs) ? data.logs : [];
+    renderLogsStatusBar(data);
+    renderRealtimeLogsConsole(_realtimeLogsCache);
+  } catch (e) {}
+}
+
+function renderLogsStatusBar(data) {
+  const zcaEl = document.getElementById('logs-zca-status');
+  const olEl = document.getElementById('logs-ollama-status');
+  const vramEl = document.getElementById('logs-ollama-vram');
+  if (zcaEl) {
+    const ok = data?.zca_server_status === 'online';
+    zcaEl.textContent = ok ? `ZCA: Online${data.version ? ' v' + data.version : ''}` : 'ZCA: Offline';
+    zcaEl.className = `mini-badge ${ok ? 'emerald' : 'rose'}`;
+  }
+  const ol = data?.ollama || {};
+  if (olEl) {
+    olEl.textContent = ol.online ? 'Ollama: Online' : 'Ollama: Offline';
+    olEl.className = `mini-badge ${ol.online ? 'emerald' : 'rose'}`;
+  }
+  if (vramEl) {
+    const loaded = Array.isArray(ol.loaded_models) ? ol.loaded_models : [];
+    if (!ol.online) {
+      vramEl.textContent = 'Локальный сервер не запущен';
+    } else if (loaded.length) {
+      vramEl.textContent = `В VRAM: ${loaded.map(m => m.name).join(', ')}`;
+    } else {
+      const inst = Array.isArray(ol.installed_models) ? ol.installed_models.length : 0;
+      vramEl.textContent = inst ? `Готов (моделей: ${inst}, VRAM свободна)` : 'Онлайн (нет моделей в VRAM)';
+    }
+  }
+}
+
+function renderRealtimeLogsConsole(rows) {
+  const box = document.getElementById('realtime-logs-console');
+  if (!box) return;
+  if (!rows || !rows.length) {
+    box.innerHTML = '<div class="log-empty-state">Записи по выбранному фильтру отсутствуют</div>';
+    return;
+  }
+  const prevAtBottom = (box.scrollHeight - box.scrollTop - box.clientHeight) < 36;
+  box.innerHTML = rows.map(r => {
+    const lvl = String(r.level || 'INFO').toUpperCase();
+    const lvlCls = lvl === 'ERROR' ? 'log-lvl-error' : (lvl === 'WARN' ? 'log-lvl-warn' : 'log-lvl-info');
+    const srcLabel = r.source === 'local_llm' ? 'local_llm' : 'zca_server';
+    const srcCls = r.source === 'local_llm' ? 'log-src-llm' : 'log-src-zca';
+    return `<div class="log-line ${lvlCls}"><span class="log-time">${escapeHtml(r.time || '')}</span><span class="log-src ${srcCls}">${escapeHtml(srcLabel)}</span><span class="log-lvl">${escapeHtml(lvl)}</span><span class="log-msg">${escapeHtml(r.message || '')}</span></div>`;
+  }).join('');
+
+  const autoScroll = document.getElementById('logs-autoscroll-toggle')?.checked ?? true;
+  if (autoScroll && (prevAtBottom || box.scrollTop === 0)) {
+    box.scrollTop = box.scrollHeight;
+  }
+}
+
+async function copyRealtimeLogs() {
+  const text = (_realtimeLogsCache || [])
+    .map(r => `[${r.timestamp || r.time || ''}] [${r.source}] [${r.level}] ${r.message || ''}`)
+    .join('\n');
+  if (!text) {
+    showToast('Нет записей для копирования', 'warn');
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    showToast(`Скопировано строк: ${_realtimeLogsCache.length}`, 'success');
+  } catch (e) {
+    showToast('Не удалось скопировать в буфер', 'err');
+  }
+}
+
+function exportRealtimeLogs() {
+  const source = (_logsFilter === 'zca_server' || _logsFilter === 'local_llm') ? _logsFilter : 'all';
+  const level = _logsFilter === 'error' ? 'error' : 'all';
+  window.open(`/api/logs/export?source=${encodeURIComponent(source)}&level=${encodeURIComponent(level)}`, '_blank');
+}
+
+async function clearRealtimeLogs() {
+  const source = (_logsFilter === 'zca_server' || _logsFilter === 'local_llm') ? _logsFilter : 'all';
+  try {
+    await fetch(`/api/logs/clear?source=${encodeURIComponent(source)}`, { method: 'POST' });
+    _realtimeLogsCache = [];
+    renderRealtimeLogsConsole([]);
+    showToast('Буфер логов очищен', 'info');
+  } catch (e) {
+    showToast('Ошибка очистки логов', 'err');
+  }
 }
 
 function connectActivityStream() {

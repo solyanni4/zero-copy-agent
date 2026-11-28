@@ -171,6 +171,13 @@ async def lifespan(app: FastAPI):
     await engine.close()
 
 logger = logging.getLogger("zca.main")
+from core.log_collector import (
+    install_log_handler,
+    log_buffer,
+    read_ollama_server_log_tail,
+    fetch_ollama_runtime_status,
+)
+install_log_handler()
 
 app = FastAPI(
     title="zero-copy-agent",
@@ -529,6 +536,16 @@ def _read_dashboard_html(path: str) -> Optional[str]:
         with open(path, "r", encoding="utf-8") as f:
             return f.read()
     return None
+
+@app.middleware("http")
+async def _no_cache_ui_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path or ""
+    if path in ("/", "/ui") or path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+    return response
+
 
 @app.get("/", response_class=HTMLResponse)
 @app.get("/ui", response_class=HTMLResponse)
@@ -1430,7 +1447,7 @@ async def _bridge_send_gemini_prompt(prompt: str, model_id: str = "gemini-advanc
     return await _send_bridge_rpc(
         "gemini_prompt",
         {"prompt": prompt, "model": model_id, "url": "https://gemini.google.com/app"},
-        timeout=95.0,
+        timeout=310.0,
     )
 
 
@@ -1900,6 +1917,45 @@ async def create_chat_completion(request: ChatCompletionRequest, http_request: R
     )
     payload_dict = _dump_model_clean(resp_payload)
     return JSONResponse(content=payload_dict, headers=headers)
+
+
+@app.get("/api/logs")
+async def api_get_logs(source: str = "all", level: str = "all", limit: int = 300):
+    """Returns ring-buffer logs for zca_server / local_llm plus live Ollama VRAM status."""
+    await asyncio.to_thread(read_ollama_server_log_tail)
+    ollama_base = getattr(getattr(orchestrator, "ollama", None), "base_url", None) or "http://127.0.0.1:11434"
+    ollama_status = await fetch_ollama_runtime_status(base_url=ollama_base)
+    rows = log_buffer.query(source=source, level=level, limit=limit)
+    return {
+        "status": "ok",
+        "zca_server_status": "online",
+        "version": __version__,
+        "ollama": ollama_status,
+        "logs": rows,
+        "count": len(rows),
+    }
+
+
+@app.get("/api/logs/export")
+async def api_export_logs(source: str = "all", level: str = "all"):
+    """Exports the current log ring-buffer as a downloadable .log text file."""
+    from fastapi.responses import PlainTextResponse
+
+    await asyncio.to_thread(read_ollama_server_log_tail)
+    content = log_buffer.export_text(source=source, level=level, limit=1000)
+    return PlainTextResponse(
+        content=content,
+        media_type="text/plain; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="zca-logs.log"'},
+    )
+
+
+@app.post("/api/logs/clear")
+async def api_clear_logs(source: str = "all"):
+    """Clears entries from the in-memory log ring-buffer."""
+    removed = log_buffer.clear(source=source)
+    return {"status": "ok", "removed": removed}
+
 
 if __name__ == "__main__":
     bind_host = os.getenv("ZCA_HOST") or getattr(config.server, "host", "127.0.0.1") or "127.0.0.1"

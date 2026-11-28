@@ -481,3 +481,108 @@ def test_user_data_dir_isolation_and_exit_21_retry(tmp_path: Path, monkeypatch):
     assert len(cleanup_calls) == 2
     assert not lockfile.exists()
     launcher.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_sequential_cdp_browser_session_calls(tmp_path: Path, monkeypatch):
+    """Verifies two sequential CDP queries (gemini-4-neon -> gemini-4-argon) succeed without hanging or lock leaks."""
+    from core.browser_launcher import browser_launcher
+    from core.browser_session import engine
+    from core.healer import ConfigHealer
+
+    monkeypatch.setenv("ZCA_DATA_DIR", str(tmp_path))
+    temp_healer = ConfigHealer(target_path=tmp_path / "subscriptions.yaml")
+    temp_healer.register_web_session(
+        provider="gemini",
+        account_id="gemini-web-primary",
+        alias="GEMINI Web Session",
+        profile_dir=str(tmp_path / "browser_profile" / "chromium"),
+    )
+    monkeypatch.setattr("core.healer.config_healer", temp_healer)
+    monkeypatch.setattr(browser_launcher, "ensure_cdp_running", lambda *a, **kw: _async_val("http://127.0.0.1:9222"))
+
+    engine.set_bridge_callbacks(is_connected=lambda: False, send_prompt=lambda *a, **kw: _async_val({"ok": False}))
+
+    close_count = 0
+    fake_page = MagicMock()
+    fake_page.url = "https://gemini.google.com/app"
+    fake_ctx = MagicMock()
+    fake_ctx.pages = [fake_page]
+    fake_cdp_browser = MagicMock()
+    fake_cdp_browser.contexts = [fake_ctx]
+
+    async def fake_close():
+        nonlocal close_count
+        close_count += 1
+
+    fake_cdp_browser.close = fake_close
+    fake_pw = MagicMock()
+    fake_pw.chromium.connect_over_cdp = lambda url: _async_val(fake_cdp_browser)
+
+    orig_pw = engine.playwright
+    engine.playwright = fake_pw
+
+    fake_driver = MagicMock()
+    fake_driver.is_authenticated = lambda: _async_val(True)
+    fake_driver.send_prompt = lambda p: _async_val(f"OK:{p}")
+    monkeypatch.setattr(engine, "_create_driver_for_provider", lambda prov, page: fake_driver)
+
+    try:
+        r1 = await engine.query("Step 1 plan", "gemini-4-neon", account_id="gemini-web-primary")
+        r2 = await engine.query("Step 3 audit", "gemini-4-argon", account_id="gemini-web-primary")
+        assert r1 == "OK:Step 1 plan"
+        assert r2 == "OK:Step 3 audit"
+        assert close_count == 2
+    finally:
+        engine.playwright = orig_pw
+
+
+@pytest.mark.asyncio
+async def test_mcp_progress_keepalive_and_async_cascade_jobs(monkeypatch):
+    """Verifies MCP notifications/progress keep-alive and start_cascade -> get_cascade_status lifecycle."""
+    import asyncio
+    import json
+    from core import mcp_server
+
+    async def slow_query(prompt: str, model: str, req_id: str = ""):
+        await asyncio.sleep(0.15)
+        return f"Done:{model}:{prompt}"
+
+    fake_orch = MagicMock()
+    fake_orch.query = slow_query
+    orig_orch = mcp_server._orchestrator
+    mcp_server.init_mcp(fake_orch)
+
+    sess_id = "test-sse-sess"
+    q: asyncio.Queue = asyncio.Queue()
+    mcp_server.active_sessions[sess_id] = q
+    try:
+        # 1. Progress keep-alive notification emitted while coroutine runs
+        res_prog = await mcp_server._run_with_mcp_progress(
+            slow_query("arch", "cascade:architect"),
+            tool_name="cascade_architect",
+            session_id=sess_id,
+            progress_token="tok-1",
+            timeout_s=5.0,
+            interval_s=0.05,
+        )
+        assert res_prog == "Done:cascade:architect:arch"
+        assert not q.empty()
+        notif = await q.get()
+        assert notif["method"] == "notifications/progress"
+        assert notif["params"]["progressToken"] == "tok-1"
+
+        # 2. start_cascade -> job_id -> get_cascade_status
+        start_raw = await mcp_server.execute_tool("start_cascade", {"task": "Build service"})
+        start_data = json.loads(start_raw)
+        assert start_data["status"] == "running"
+        job_id = start_data["job_id"]
+
+        await asyncio.sleep(0.25)
+        status_raw = await mcp_server.execute_tool("get_cascade_status", {"job_id": job_id})
+        status_data = json.loads(status_raw)
+        assert status_data["status"] == "done"
+        assert status_data["result"] == "Done:cascade:architect:Build service"
+    finally:
+        mcp_server.active_sessions.pop(sess_id, None)
+        mcp_server._orchestrator = orig_orch

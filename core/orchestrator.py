@@ -256,6 +256,22 @@ class HybridOrchestrator:
             return True
         return self._has_healthy_browser_for_model(target, provider_hint)
 
+    def _resolve_cascade_channel(self) -> str:
+        """Determines actual display channel ('Chrome Bridge' vs 'API') for cascade:architect."""
+        arch_target = getattr(self, "architect_model", "gemini-4-neon") or "gemini-4-neon"
+        arch_prov = self._detect_provider(arch_target)
+        has_api_key = bool(arch_prov and mesh.get_active_key(arch_prov))
+        bridge_fn = getattr(self.browser_engine, "is_bridge_connected", None)
+        bridge_connected = bool(bridge_fn()) if callable(bridge_fn) else False
+        has_web = (
+            bridge_connected
+            or self._has_healthy_browser_for_model(arch_target, arch_prov)
+            or bool(arch_prov and mesh.get_active_web_account(arch_prov))
+        )
+        if has_web and not has_api_key:
+            return "Chrome Bridge"
+        return "API"
+
     async def _find_next_vertical_candidate(
         self, failed_target: str, has_tools: bool = False
     ) -> Optional[Tuple[str, str]]:
@@ -1211,7 +1227,7 @@ class HybridOrchestrator:
 
             # 3. Cascade 'Architect' Mode (only when no IDE tools/tool_choice supplied)
             if target == "cascade:architect" and not has_tools:
-                route_prov, route_model, route_chan = "cascade", "cascade:architect", "API"
+                route_prov, route_model, route_chan = "cascade", "cascade:architect", self._resolve_cascade_channel()
                 activity_tracker.log_event(
                     req_id=eff_req_id, status="started", requested_model=model_id,
                     actual_model=route_model, provider=route_prov, channel=route_chan,
@@ -1546,7 +1562,7 @@ class HybridOrchestrator:
                 )
 
             if target == "cascade:architect" and not has_tools:
-                route_prov, route_model, route_chan = "cascade", "cascade:architect", "API"
+                route_prov, route_model, route_chan = "cascade", "cascade:architect", self._resolve_cascade_channel()
             elif has_mesh_key:
                 route_prov = self._resolve_api_provider_label(provider, target, state=key_state)
                 route_model = target

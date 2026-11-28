@@ -170,32 +170,39 @@ class BrowserSessionEngine:
             raise RuntimeError(f"Не удалось запустить изолированный Chrome (CDP) для '{target_acc}' ({prov}).")
 
         logger.info(f"[ENGINE] Routing '{target_acc}' ({prov}) via Isolated Chrome (CDP) at {cdp_url}")
-        await self._ensure_playwright()
-        browser = await self.playwright.chromium.connect_over_cdp(cdp_url)
-        try:
-            ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
-            page = ctx.pages[0] if ctx.pages else await ctx.new_page()
-            driver = self._create_driver_for_provider(prov, page)
-            if not await driver.is_authenticated():
-                self._record_web_failure(prov, target_acc)
-                raise RuntimeError(
-                    f"Веб-сессия '{target_acc}' ({prov}) не авторизована в Isolated Chrome (CDP). Нажмите 'Вход'."
-                )
-            response = await driver.send_prompt(prompt)
-            browser_launcher.touch_activity()
-            self._last_used[target_acc] = time.time()
-            self._record_web_success(prov, target_acc)
-            return response
-        except Exception as e:
-            self._record_web_failure(prov, target_acc)
-            if isinstance(e, RuntimeError):
-                raise
-            raise RuntimeError(f"Ошибка Isolated Chrome (CDP) для '{target_acc}' ({prov}): {e}") from e
-        finally:
+        lock = self._get_lock(target_acc)
+        async with lock:
+            await self._ensure_playwright()
+            browser = await self.playwright.chromium.connect_over_cdp(cdp_url)
             try:
-                await browser.close()
-            except Exception:
-                pass
+                ctx = browser.contexts[0] if browser.contexts else await browser.new_context()
+                page = ctx.pages[0] if ctx.pages else await ctx.new_page()
+                driver = self._create_driver_for_provider(prov, page)
+                if not await driver.is_authenticated():
+                    self._record_web_failure(prov, target_acc)
+                    raise RuntimeError(
+                        f"Веб-сессия '{target_acc}' ({prov}) не авторизована в Isolated Chrome (CDP). Нажмите 'Вход'."
+                    )
+                response = await driver.send_prompt(prompt)
+                browser_launcher.touch_activity()
+                self._last_used[target_acc] = time.time()
+                self._record_web_success(prov, target_acc)
+                return response
+            except Exception as e:
+                self._record_web_failure(prov, target_acc)
+                if isinstance(e, TimeoutError):
+                    try:
+                        await page.goto(target_url, wait_until="domcontentloaded", timeout=15000)
+                    except Exception:
+                        pass
+                if isinstance(e, RuntimeError):
+                    raise
+                raise RuntimeError(f"Ошибка Isolated Chrome (CDP) для '{target_acc}' ({prov}): {e}") from e
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
 
     async def _execute_bridge_query(self, prompt: str, model_id: str, target_acc: str, prov: str) -> str:
         """Executes a prompt over active Browser Bridge WebSocket (Priority 1)."""

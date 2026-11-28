@@ -85,17 +85,24 @@ async def test_mcp_offload_enabled_routes_profiles_and_logs_mcp_source(monkeypat
     res_logs = await mcp_server.execute_tool("zca_summarize_logs", {"raw_output": "ERR line 1\nERR line 2"})
     res_tests = await mcp_server.execute_tool("zca_generate_tests", {"target_code": "def f(): return 1", "profile": "local"})
 
-    assert res_fast == "ok:gemini-3.5-flash-lite"
+    assert res_fast == "ok:gemini-4-neon"
     assert res_local == "ok:ollama/qwen2.5-coder:14b"
     assert res_smart == "ok:gemini-4-neon"
-    assert res_logs == "ok:gemini-3.5-flash-lite"
+    assert res_logs == "ok:gemini-4-neon"
     assert res_tests == "ok:ollama/qwen2.5-coder:14b"
     assert [c[1] for c in calls] == [
-        "gemini-3.5-flash-lite",
+        "gemini-4-neon",
         "ollama/qwen2.5-coder:14b",
         "gemini-4-neon",
-        "gemini-3.5-flash-lite",
+        "gemini-4-neon",
         "ollama/qwen2.5-coder:14b",
     ]
     recent = activity_tracker.get_recent_events(limit=10)
     assert any(ev.get("source") == "MCP" and ev.get("action") == "mcp.zca_delegate" for ev in recent)
+
+    # Active model on orchestrator is honored for fast profile while smart stays gemini-4-neon
+    fake_orch.active_model = "gemini-4-argon"
+    res_active_fast = await mcp_server.execute_tool("zca_delegate", {"prompt": "Hi", "profile": "fast"})
+    res_active_smart = await mcp_server.execute_tool("zca_delegate", {"prompt": "Arch", "profile": "smart"})
+    assert res_active_fast == "ok:gemini-4-argon"
+    assert res_active_smart == "ok:gemini-4-neon"

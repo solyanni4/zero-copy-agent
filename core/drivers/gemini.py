@@ -125,7 +125,7 @@ class GeminiDriver(BaseDriver):
 
         # 5. Wait for new generation
         await asyncio.sleep(2)
-        max_wait = 60
+        max_wait = 300
         waited = 0
         last_text = ""
         saw_generation_signal = False

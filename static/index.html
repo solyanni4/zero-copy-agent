@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>zero-copy-agent · v1.2.0</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.2.0-ui2" />
 </head>
 <body>
   <div class="app-shell">
@@ -669,28 +669,75 @@
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h1 class="page-title">Сквозной журнал ActivityTracker</h1>
-                <p class="page-desc">Реальные запросы от IDE, MCP и Web UI: запрошенная и фактическая модель, канал, TTFT и статус</p>
+                <h1 class="page-title">Логи и диагностика</h1>
+                <p class="page-desc">Переключайтесь между сводкой запросов и живым терминалом сервера ZCA / MCP / Ollama</p>
               </div>
-              <div class="page-actions">
-                <button type="button" onclick="clearActivityFeed()" class="btn btn-ghost">Очистить журнал</button>
+              <div class="page-actions" style="gap:10px;flex-wrap:wrap;">
+                <div class="logs-mode-switch" id="logs-mode-switch">
+                  <button type="button" class="btn btn-sm btn-ghost" data-logs-mode="table" onclick="switchLogsMode('table')">Таблица (ActivityTracker)</button>
+                  <button type="button" class="btn btn-sm btn-primary" data-logs-mode="terminal" onclick="switchLogsMode('terminal')">Терминал (Логи сервера и LLM)</button>
+                </div>
               </div>
             </div>
-            <div class="surface-card">
-              <div class="table-wrap">
-                <table class="data-table">
-                  <thead>
-                    <tr>
-                      <th>Время</th>
-                      <th>Источник</th>
-                      <th>Запрос → Фактическая цель</th>
-                      <th>Канал</th>
-                      <th>TTFT / Длительность</th>
-                      <th>Статус</th>
-                    </tr>
-                  </thead>
-                  <tbody id="full-logs-tbody"></tbody>
-                </table>
+
+            <!-- MODE 1: TERMINAL (DEFAULT) -->
+            <div id="logs-panel-terminal">
+              <div class="logs-status-strip">
+                <div class="logs-status-item">
+                  <span class="mini-badge emerald" id="logs-zca-status">ZCA: Online</span>
+                  <span class="mini-badge slate" id="logs-ollama-status">Ollama: проверка...</span>
+                  <span class="field-hint" id="logs-ollama-vram" style="font-family:var(--font-mono);"></span>
+                </div>
+                <div class="logs-filter-bar" id="logs-filter-bar">
+                  <button type="button" class="btn btn-sm btn-primary" data-log-filter="all" onclick="setLogsFilter('all')">Все</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-log-filter="zca_server" onclick="setLogsFilter('zca_server')">ZCA / MCP</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-log-filter="local_llm" onclick="setLogsFilter('local_llm')">Ollama (GPU)</button>
+                  <button type="button" class="btn btn-sm btn-ghost" data-log-filter="error" onclick="setLogsFilter('error')">Только ошибки</button>
+                </div>
+              </div>
+
+              <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
+                <label class="inline-check" style="font-size:12px;margin-right:auto;">
+                  <input type="checkbox" id="logs-autoscroll-toggle" checked />
+                  <span>Автопрокрутка</span>
+                </label>
+                <button type="button" onclick="copyRealtimeLogs()" class="btn btn-ghost btn-sm">Копировать всё</button>
+                <button type="button" onclick="exportRealtimeLogs()" class="btn btn-ghost btn-sm">Скачать .log</button>
+                <button type="button" onclick="clearRealtimeLogs()" class="btn btn-ghost btn-sm">Очистить</button>
+              </div>
+
+              <div class="surface-card" style="padding:0;overflow:hidden;">
+                <div id="realtime-logs-console" class="realtime-logs-console">
+                  <div class="log-empty-state">Загрузка логов...</div>
+                </div>
+              </div>
+            </div>
+
+            <!-- MODE 2: TABLE (ACTIVITY TRACKER) -->
+            <div id="logs-panel-table" class="hidden">
+              <div class="surface-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+                  <div>
+                    <strong style="font-size:13px;">Сквозной журнал ActivityTracker</strong>
+                    <span class="field-hint" style="margin-left:8px;">Нажмите на строку с ERROR, чтобы раскрыть полный текст ошибки</span>
+                  </div>
+                  <button type="button" onclick="clearActivityFeed()" class="btn btn-ghost btn-sm">Очистить журнал</button>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>Время</th>
+                        <th>Источник</th>
+                        <th>Запрос → Фактическая цель</th>
+                        <th>Канал</th>
+                        <th>TTFT / Длительность</th>
+                        <th>Статус</th>
+                      </tr>
+                    </thead>
+                    <tbody id="full-logs-tbody"></tbody>
+                  </table>
+                </div>
               </div>
             </div>
           </div>
@@ -1130,6 +1177,6 @@
   </div>
 
   <div class="toast-container" id="toast-container"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=1.2.0-ui2"></script>
 </body>
 </html>
