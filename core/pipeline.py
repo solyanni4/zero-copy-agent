@@ -30,10 +30,12 @@ from core.audit import (
     LocalHardGate,
     ValidationOutcome,
     ValidationResult,
+    collect_workspace_bare_imports,
     compact_prompt_preserving_file_graph,
     deterministic_pre_fix,
     extract_file_graph_block,
     extract_project_files_from_spec,
+    find_workspace_vendor_js,
     sanitize_extracted_project_files,
     strip_web_ui_code_chrome,
     strip_zca_attribution_banner,
@@ -322,6 +324,131 @@ def should_escalate_tier(tier_errors: List[List[str]]) -> bool:
     return set(curr_errs) == set(prev_errs)
 
 
+def _quote_unquoted_json_keys(raw_json: str) -> str:
+    """Normalizes JS-style object keys without double quotes (and single-quoted keys) to strict JSON keys."""
+    s = str(raw_json or "")
+    if not s:
+        return s
+    out: List[str] = []
+    stack: List[str] = []
+    in_str: Optional[str] = None
+    escape = False
+    expect_key = False
+    n = len(s)
+    i = 0
+    while i < n:
+        ch = s[i]
+        if in_str is not None:
+            out.append(ch)
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == in_str:
+                if in_str == '"':
+                    j = i + 1
+                    while j < n and s[j] in " \t\r\n":
+                        j += 1
+                    if j >= n or s[j] in (",", "}", "]", ":"):
+                        in_str = None
+                        expect_key = False
+                else:
+                    in_str = None
+                    expect_key = False
+            i += 1
+            continue
+
+        if ch in " \t\r\n":
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "{":
+            stack.append("{")
+            expect_key = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "[":
+            stack.append("[")
+            expect_key = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch in ("}", "]"):
+            if stack:
+                stack.pop()
+            expect_key = False
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ",":
+            expect_key = bool(stack and stack[-1] == "{")
+            out.append(ch)
+            i += 1
+            continue
+        if ch == ":":
+            expect_key = False
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == '"':
+            in_str = '"'
+            out.append(ch)
+            i += 1
+            continue
+
+        if ch == "'":
+            j = i + 1
+            sq_chars: List[str] = []
+            esc_sq = False
+            closed = False
+            while j < n:
+                c2 = s[j]
+                if esc_sq:
+                    sq_chars.append(c2)
+                    esc_sq = False
+                elif c2 == "\\":
+                    esc_sq = True
+                elif c2 == "'":
+                    closed = True
+                    j += 1
+                    break
+                else:
+                    sq_chars.append(c2)
+                j += 1
+            if closed:
+                raw_sq = "".join(sq_chars).replace('"', '\\"')
+                out.append(f'"{raw_sq}"')
+                expect_key = False
+                i = j
+                continue
+            in_str = "'"
+            out.append(ch)
+            i += 1
+            continue
+
+        if expect_key and (ch.isalpha() or ch in ("_", "$")):
+            j = i + 1
+            while j < n and (s[j].isalnum() or s[j] in ("_", "$", "-")):
+                j += 1
+            k = j
+            while k < n and s[k] in " \t\r\n":
+                k += 1
+            if k < n and s[k] == ":":
+                out.append(f'"{s[i:j]}"')
+                expect_key = False
+                i = j
+                continue
+
+        out.append(ch)
+        if expect_key:
+            expect_key = False
+        i += 1
+    return "".join(out)
+
+
 def _repair_unescaped_json_quotes(raw_json: str) -> str:
     """Repairs common LLM JSON defects: unescaped double quotes inside string values, raw newlines, trailing commas."""
     s = str(raw_json or "").strip()
@@ -369,23 +496,31 @@ def _extract_json_dict(raw: str) -> Optional[Dict[str, Any]]:
     text = (raw or "").strip()
     if not text:
         return None
-    fence = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    candidates: List[str] = []
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
     if fence:
-        text = fence.group(1).strip()
-    else:
-        brace = re.search(r"(\{.*\})", text, flags=re.DOTALL)
-        if brace:
-            text = brace.group(1).strip()
-    try:
-        obj = json.loads(text)
-        return obj if isinstance(obj, dict) else None
-    except Exception:
-        try:
-            repaired = _repair_unescaped_json_quotes(text)
-            obj2 = json.loads(repaired)
-            return obj2 if isinstance(obj2, dict) else None
-        except Exception:
-            return None
+        candidates.append(fence.group(1).strip())
+    brace = re.search(r"(\{.*\})", text, flags=re.DOTALL)
+    if brace:
+        b_txt = brace.group(1).strip()
+        if b_txt not in candidates:
+            candidates.append(b_txt)
+    if not candidates:
+        candidates.append(text)
+
+    for cand in candidates:
+        for attempt_fn in (
+            lambda s: s,
+            _repair_unescaped_json_quotes,
+            lambda s: _repair_unescaped_json_quotes(_quote_unquoted_json_keys(s)),
+        ):
+            try:
+                obj = json.loads(attempt_fn(cand))
+                if isinstance(obj, dict):
+                    return obj
+            except Exception:
+                continue
+    return None
 
 
 def _looks_like_raw_source(raw: str, target_file: str) -> bool:
@@ -444,6 +579,12 @@ def _should_trigger_web_search(error_text: str) -> bool:
         "does not provide an export",
         "cannot find module './",
         "cannot find module '../",
+        "failed to resolve module specifier",
+        "relative references must start with",
+        "status of 404",
+        "404 (file not found)",
+        "file not found",
+        "визуальный отк",
         "html_asset",
         "html_importmap",
         "обрыв кода",
@@ -457,6 +598,42 @@ def _should_trigger_web_search(error_text: str) -> bool:
         if any(h in low for h in ("127.0.0.1", "localhost", "::1", "workspace", "/src/", "index.html", "style.css")) or "https://" not in low:
             return False
     return True
+
+
+def _build_importmap_guard_note(
+    workspace: Optional[Path],
+    target_file: str,
+    error_context: str = "",
+) -> str:
+    """Protects <script type='importmap'> from accidental removal when JS modules use bare specifiers."""
+    if not str(target_file or "").lower().endswith((".html", ".htm")):
+        return ""
+    bare_imports = collect_workspace_bare_imports(workspace) if workspace is not None else set()
+    low_ctx = str(error_context or "").lower()
+    triggered = bool(bare_imports) or any(
+        tok in low_ctx for tok in ("importmap", "node_modules", "failed to resolve module specifier")
+    )
+    if not triggered:
+        return ""
+    vendor_files = find_workspace_vendor_js(workspace) if workspace is not None else []
+    bare_label = ", ".join(sorted(bare_imports)[:6]) if bare_imports else "three, three/addons/..."
+    if vendor_files:
+        target_advice = (
+            f"Найдены локальные vendor-файлы: {', '.join(vendor_files[:6])}. "
+            "Замени несуществующий ./node_modules/... на реальный ./vendor/... путь либо на рабочий CDN URL."
+        )
+    else:
+        target_advice = (
+            "Локальной папки ./node_modules/ или ./vendor/ в workspace нет, поэтому замени ./node_modules/... "
+            "на рабочий CDN URL (например https://unpkg.com/three@0.170.0/build/three.module.js и "
+            "\"three/addons/\": \"https://unpkg.com/three@0.170.0/examples/jsm/\")."
+        )
+    return (
+        "\nПРАВИЛО ДЛЯ IMPORTMAP (КРИТИЧНО):\n"
+        f"- КАТЕГОРИЧЕСКИ ЗАПРЕЩЕНО удалять `<script type=\"importmap\">`, так как в JS-модулях используются bare imports ({bare_label}).\n"
+        f"- {target_advice}\n"
+        "- Сохрани точный маппинг всех bare specifiers в <script type=\"importmap\">."
+    )
 
 
 def _canonicalize_batch_rel(rel_raw: str, expected_files: Optional[List[str]] = None) -> str:
@@ -1855,6 +2032,7 @@ class AutonomousPipeline:
                 err_ctx += f"\nЗАМЕЧАНИЯ АРХИТЕКТОРА:\n{external_feedback}"
             if search_hints:
                 err_ctx += f"\nПОДСКАЗКИ ИЗ WEB SEARCH:\n{search_hints}"
+            err_ctx += _build_importmap_guard_note(workspace, target_file, error_context=err_ctx)
 
             if str(model_id or "").startswith("ollama/"):
                 # Keep per-file Ollama prompts compact (<= 7500 chars) to avoid context overflow and capability refusals
@@ -1986,6 +2164,12 @@ class AutonomousPipeline:
                 continue
 
             parsed_files = _parse_generated_files(raw_code, [target_file])
+            if parsed_files:
+                try:
+                    from core.browser_session import web_session_inspector
+                    web_session_inspector.attach_latest_extracted_files(list(parsed_files.keys()))
+                except Exception:
+                    pass
             try:
                 from core.mesh import mesh as zca_mesh
                 meta = getattr(self.orchestrator, "_last_route_meta", None) or {}
@@ -2118,6 +2302,11 @@ class AutonomousPipeline:
                     )
                     forced_files = _parse_generated_files(forced_raw, [target_file])
                     if forced_files:
+                        try:
+                            from core.browser_session import web_session_inspector
+                            web_session_inspector.attach_latest_extracted_files(list(forced_files.keys()))
+                        except Exception:
+                            pass
                         last_written, _, forced_errs = _stage_and_validate_files(
                             workspace, forced_files, req_id=f"{req_id}-{role}-force", pending_files=pending_files
                         )
@@ -2732,7 +2921,11 @@ class AutonomousPipeline:
                 task_summary=compressed_spec,
                 orchestrator=self.orchestrator,
             )
-            if qc.get("verdict") == "REJECT":
+            if qc.get("skipped") or str(qc.get("source") or "").startswith("skipped"):
+                skip_reason = "; ".join(qc.get("reasons") or ["skipped: text-only channel"])
+                logger.info(f"[Pipeline] Visual QC skipped: {skip_reason}")
+                self._emit("visual_qc", tier=1, message=f"Визуальный ОТК пропущен ({skip_reason})")
+            elif qc.get("verdict") == "REJECT":
                 visual_qc_rejected = True
                 summary = "Визуальный ОТК (gemini-decision-1) отклонил рендер: " + "; ".join(qc.get("reasons") or ["брак вёрстки/рендера"])
                 local_report.append(summary)
@@ -3015,10 +3208,11 @@ async def execute_ide_rework(
     if not issues_block:
         return {"ok": False, "status": "error", "error": "Список замечаний issues пуст."}
 
+    importmap_guard = _build_importmap_guard_note(ws_root, rel_clean, error_context=issues_block)
     code_snippet = code_text[:28000]
     prompt = (
         f"Выполни точечную доработку файла '{rel_clean}' по замечаниям из IDE.\n"
-        f"ЗАМЕЧАНИЯ / ОШИБКИ (ИСПРАВЬ ИХ):\n{issues_block[:4000]}\n\n"
+        f"ЗАМЕЧАНИЯ / ОШИБКИ (ИСПРАВЬ ИХ):\n{issues_block[:4000]}{importmap_guard}\n\n"
         f"ТЕКУЩИЙ КОД ФАЙЛА '{rel_clean}':\n```\n{code_snippet}\n```\n\n"
         f"Верни ТОЛЬКО обновлённый полный код файла '{rel_clean}' в одном блоке ```...``` или === FILE: {rel_clean} === без лишних пояснений."
     )
@@ -3090,6 +3284,12 @@ async def execute_ide_rework(
             cand_body = parsed.get(rel_clean)
             if not cand_body:
                 raise ValueError(f"Модель '{cand_model}' не вернула валидный код для '{rel_clean}'")
+
+            try:
+                from core.browser_session import web_session_inspector
+                web_session_inspector.attach_latest_extracted_files([rel_clean])
+            except Exception:
+                pass
 
             cand_body = deterministic_pre_fix(cand_body, rel_clean)
             ws_root.mkdir(parents=True, exist_ok=True)

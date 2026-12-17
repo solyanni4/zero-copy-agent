@@ -774,6 +774,59 @@ def detect_truncation(content: str, rel_path: str = "") -> Optional[str]:
     return None
 
 
+_SKIP_SCAN_DIRS = {"node_modules", ".git", ".zca_staging", "dist", "build", "__pycache__", ".venv", "venv"}
+_JS_COMMENT_RE = re.compile(r"/\*[\s\S]*?\*/|//[^\n]*")
+_ES_SPECIFIER_RE = re.compile(
+    r"""(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|import\s*\(\s*)['"]([^'"]+)['"]"""
+)
+
+
+def _is_bare_module_specifier(specifier: str) -> bool:
+    sp = str(specifier or "").strip()
+    if not sp:
+        return False
+    return not sp.startswith(("./", "../", "/", "http://", "https://", "data:", "blob:", "file://"))
+
+
+def collect_workspace_bare_imports(workspace: Optional[Path]) -> set:
+    """Collects non-relative ES bare specifiers (e.g. 'three', 'three/addons/...') across JS/MJS files."""
+    bare: set = set()
+    if workspace is None or not Path(workspace).is_dir():
+        return bare
+    root = Path(workspace)
+    for path in root.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() not in (".js", ".mjs"):
+            continue
+        if any(part in _SKIP_SCAN_DIRS for part in path.relative_to(root).parts):
+            continue
+        try:
+            text = _JS_COMMENT_RE.sub("", path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        for m in _ES_SPECIFIER_RE.finditer(text):
+            sp = m.group(1).strip()
+            if _is_bare_module_specifier(sp):
+                bare.add(sp)
+    return bare
+
+
+def find_workspace_vendor_js(workspace: Optional[Path]) -> List[str]:
+    """Returns sorted './vendor/...' JS/MJS paths present in workspace if a vendor directory exists."""
+    if workspace is None:
+        return []
+    vendor_dir = Path(workspace) / "vendor"
+    if not vendor_dir.is_dir():
+        return []
+    root = Path(workspace)
+    found: List[str] = []
+    for path in sorted(vendor_dir.rglob("*")):
+        if path.is_file() and path.suffix.lower() in (".js", ".mjs"):
+            found.append("./" + path.relative_to(root).as_posix())
+    return found
+
+
 class _HtmlAssetParser(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -918,12 +971,13 @@ class ValidatorRegistry:
                 reason="crash",
             )
 
-        # Cache deterministic results only when no cross-file links were deferred or missing-target rules ran
+        # Cache deterministic results only when no cross-file links were deferred or HTML workspace checks ran
         cross_file_fail = (
             res.outcome == ValidationOutcome.FAIL
             and res.rule in ("local_import", "html_asset", "html_importmap")
         )
-        if res.outcome != ValidationOutcome.UNVERIFIED and not deferred and not cross_file_fail:
+        is_html_ws = workspace is not None and rel_path.lower().endswith((".html", ".htm"))
+        if res.outcome != ValidationOutcome.UNVERIFIED and not deferred and not cross_file_fail and not is_html_ws:
             self._cache[cache_key] = res
         return res
 
@@ -1059,6 +1113,13 @@ class ValidatorRegistry:
                     message="Незакрытый тег <script> или <style> (возможный обрыв)",
                     reason="unclosed_tag",
                 ), False
+            mapped_imports: Dict[str, str] = {}
+            vendor_files = find_workspace_vendor_js(workspace) if workspace is not None else []
+            vendor_hint = (
+                f"Замени путь на существующий локальный файл ({', '.join(vendor_files[:4])}) либо на рабочий CDN URL."
+                if vendor_files
+                else "Замени несуществующий локальный ./node_modules/... на рабочий CDN URL (например https://unpkg.com/...)."
+            )
             for line_no, imap_raw in parser.importmap_texts:
                 try:
                     imap = json.loads(imap_raw)
@@ -1070,6 +1131,10 @@ class ValidatorRegistry:
                         rule="html_importmap",
                         message=f"Невалидный JSON в importmap: {e.msg}",
                     ), False
+                if isinstance(imap, dict) and isinstance(imap.get("imports"), dict):
+                    for k, v in imap["imports"].items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            mapped_imports[k.strip()] = v.strip()
                 if workspace is not None and isinstance(imap, dict):
                     for _, target_url in (imap.get("imports") or {}).items():
                         if isinstance(target_url, str) and target_url.startswith(("./", "../")):
@@ -1084,8 +1149,31 @@ class ValidatorRegistry:
                                     file=rel_path,
                                     line=line_no,
                                     rule="html_importmap",
-                                    message=f"Локальный ресурс importmap '{target_url}' не найден",
+                                    message=(
+                                        f"Локальный ресурс importmap '{target_url}' не найден. "
+                                        f"НЕ удаляй <script type=\"importmap\">! {vendor_hint}"
+                                    ),
                                 ), deferred
+            if workspace is not None:
+                bare_imports = collect_workspace_bare_imports(workspace)
+                if bare_imports:
+                    missing_bare = sorted(
+                        sp for sp in bare_imports
+                        if sp not in mapped_imports
+                        and not any(k.endswith("/") and sp.startswith(k) for k in mapped_imports)
+                    )
+                    if missing_bare:
+                        return ValidationResult(
+                            outcome=ValidationOutcome.FAIL,
+                            file=rel_path,
+                            line=parser.importmap_texts[0][0] if parser.importmap_texts else 1,
+                            rule="html_importmap",
+                            message=(
+                                f"В JS-модулях используются bare imports ({', '.join(missing_bare[:6])}), "
+                                f"но в '{rel_path}' отсутствует <script type=\"importmap\"> с их маппингом. "
+                                f"НЕ удаляй importmap — {vendor_hint}"
+                            ),
+                        ), deferred
             if workspace is not None:
                 base_dir = (workspace / rel_path).resolve().parent
                 for line_no, ref in parser.local_refs:

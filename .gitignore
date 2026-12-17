@@ -24,3 +24,5 @@ zca_logs*.state.json
 activity_events.jsonl
 web_sessions.jsonl
 semantic_clusters_cache.json
+bench_reports/
+bench_workspace/

@@ -100,6 +100,49 @@ def _resolve_google_api_key() -> Optional[str]:
     return env_key.strip() if env_key and env_key.strip() else None
 
 
+_TEXT_ONLY_CHANNEL_MARKERS = (
+    "web_only",
+    "web_local",
+    "local_only",
+    "hybrid",
+    "gemini-web",
+    "aistudio-web",
+    "google:gemini-web",
+    "google:aistudio",
+    "local:ollama",
+    "ollama",
+)
+
+
+def _supports_native_image_attachments(orchestrator: Any, model_id: str = "") -> bool:
+    """Returns False when the orchestrator routes via a text-only channel without native image upload support."""
+    if orchestrator is None:
+        return False
+    cap_fn = getattr(orchestrator, "supports_native_image_attachments", None)
+    if callable(cap_fn):
+        try:
+            return bool(cap_fn(model_id))
+        except TypeError:
+            return bool(cap_fn())
+    if getattr(orchestrator, "supports_image_attachments", None) is False:
+        return False
+    if str(model_id or "").strip().lower().startswith("ollama/"):
+        return False
+    exec_pol = getattr(orchestrator, "execution_policy", None)
+    if exec_pol is not None:
+        prof = str(getattr(getattr(exec_pol, "profile", None), "value", getattr(exec_pol, "profile", "")) or "").lower()
+        if prof in _TEXT_ONLY_CHANNEL_MARKERS:
+            return False
+    meta = getattr(orchestrator, "_last_route_meta", None)
+    if isinstance(meta, dict):
+        contour = str(meta.get("contour") or meta.get("channel") or "").lower()
+        if any(m in contour for m in _TEXT_ONLY_CHANNEL_MARKERS):
+            return False
+    if getattr(orchestrator, "browser_engine", None) is not None and cap_fn is None:
+        return False
+    return True
+
+
 class GeminiDecisionClient:
     """Client for Google Gemini Decision 1 fast probabilistic routing & visual QC."""
 
@@ -242,6 +285,17 @@ class GeminiDecisionClient:
                         chosen_mm = cand
                         break
                 if chosen_mm:
+                    if not _supports_native_image_attachments(orchestrator, chosen_mm):
+                        logger.info(
+                            f"[Decision1] Visual QC fallback skipped: text-only channel (model='{chosen_mm}')"
+                        )
+                        return {
+                            "source": "skipped:text_only",
+                            "verdict": "PASS",
+                            "defect_probability": 0.0,
+                            "reasons": ["skipped: text-only channel"],
+                            "skipped": True,
+                        }
                     qc_prompt = (
                         "Ты визуальный ОТК (Tier 0). Ответь строго по Yes/No чек-листу на скриншот (PNG base64 ниже) по задаче: "
                         f"{task_summary[:300]}\n"

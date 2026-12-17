@@ -18,7 +18,7 @@ from core.version import __version__
 
 
 def test_version_is_at_least_1_2_1():
-    assert __version__ == "1.5.0"
+    assert __version__ == "1.5.1"
 
 
 def test_ollama_thinking_model_expands_token_budget():

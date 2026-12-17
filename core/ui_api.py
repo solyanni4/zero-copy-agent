@@ -535,12 +535,64 @@ async def toggle_local_llm(request: Request, body: LocalLLMToggleRequest):
     }
 
 
+_ollama_install_task: Optional[asyncio.Task] = None
+
+
 @ui_router.post("/local-llm/install")
 async def install_local_llm_service():
-    """Safely installs local Ollama service (winget on Windows) with bounded timeout and clear error reporting."""
+    """Safely installs local Ollama service (streaming setup with winget fallback) and returns final result."""
     from core.ollama_launcher import ollama_launcher
     result = await ollama_launcher.install_ollama(timeout=300.0)
     return result
+
+
+@ui_router.post("/local-llm/install/start")
+async def start_local_llm_install():
+    """Starts Ollama download/installation in the background so UI can poll live progress immediately."""
+    global _ollama_install_task
+    from core.ollama_launcher import ollama_launcher
+
+    if _ollama_install_task is not None and not _ollama_install_task.done():
+        st = ollama_launcher.get_install_status()
+        return {**st, "install_ok": st.get("ok"), "ok": True, "started": False}
+
+    ollama_launcher._install_cancel_requested = False
+    ollama_launcher._update_install_state(
+        active=True,
+        done=False,
+        ok=None,
+        status="checking",
+        stage="checking",
+        percent=2.0,
+        downloaded_bytes=0,
+        total_bytes=0,
+        speed_mb_s=0.0,
+        detail="Запуск загрузки и установки Ollama...",
+        error=None,
+    )
+    _ollama_install_task = asyncio.create_task(ollama_launcher.install_ollama(timeout=300.0))
+    st = ollama_launcher.get_install_status()
+    return {**st, "install_ok": st.get("ok"), "ok": True, "started": True}
+
+
+@ui_router.get("/local-llm/install/status")
+async def get_local_llm_install_status():
+    """Returns live Ollama download/install progress for the UI."""
+    from core.ollama_launcher import ollama_launcher
+    st = ollama_launcher.get_install_status()
+    return {**st, "install_ok": st.get("ok"), "ok": True}
+
+
+@ui_router.post("/local-llm/install/cancel")
+async def cancel_local_llm_install():
+    """Cancels an active background Ollama installation."""
+    global _ollama_install_task
+    from core.ollama_launcher import ollama_launcher
+
+    status = ollama_launcher.cancel_install()
+    if _ollama_install_task is not None and not _ollama_install_task.done():
+        _ollama_install_task.cancel()
+    return {**status, "install_ok": status.get("ok"), "ok": True}
 
 
 @ui_router.post("/antigravity/toggle")

@@ -212,7 +212,7 @@ def test_smoke_aistudio_cli_parser_and_version_1_3_0():
     assert d5.tier == 5
     assert d5.model == "gemini-nano-banana-2.1"
 
-    assert __version__ == "1.5.0"
+    assert __version__ == "1.5.1"
 
 
 async def _async_val(v):

@@ -82,6 +82,7 @@ class WebSessionInspector:
     def __init__(self, max_entries: int = 50):
         self.max_entries = max(1, int(max_entries))
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._entries: deque = deque(maxlen=self.max_entries)
         self._by_id: Dict[str, Dict[str, Any]] = {}
 
@@ -235,21 +236,71 @@ class WebSessionInspector:
         self.record_finish(rid, status="cooldown", duration_ms=0, error=reason)
         return rid
 
-    def attach_latest_extracted_files(self, files: List[str], stage: Optional[str] = None) -> None:
+    def attach_latest_extracted_files(
+        self,
+        files: List[str],
+        stage: Optional[str] = None,
+        request_id: Optional[str] = None,
+    ) -> None:
         if not files:
             return
+        matched_id: Optional[str] = None
+        merged_files: List[str] = []
         with self._lock:
-            for entry in reversed(self._entries):
-                if stage and entry.get("stage") != stage:
-                    continue
-                if entry.get("status") == "done":
-                    existing = list(entry.get("extracted_files") or [])
-                    for f in files:
-                        sf = str(f)
-                        if sf not in existing:
-                            existing.append(sf)
-                    entry["extracted_files"] = existing
-                    break
+            candidates = list(reversed(self._entries))
+            target_entry = None
+            if request_id:
+                target_entry = self._by_id.get(request_id)
+            if target_entry is None:
+                for entry in candidates:
+                    if stage and entry.get("stage") != stage:
+                        continue
+                    if entry.get("status") == "done":
+                        target_entry = entry
+                        break
+            if target_entry is not None:
+                existing = list(target_entry.get("extracted_files") or [])
+                for f in files:
+                    sf = str(f)
+                    if sf not in existing:
+                        existing.append(sf)
+                target_entry["extracted_files"] = existing
+                matched_id = str(target_entry.get("request_id") or "") or None
+                merged_files = list(existing)
+        if matched_id:
+            self._update_jsonl_extracted_files(matched_id, merged_files)
+
+    def _update_jsonl_extracted_files(self, request_id: str, extracted_files: List[str]) -> None:
+        try:
+            from core.config import config as app_cfg, get_data_dir
+            exec_cfg = getattr(app_cfg, "execution", None)
+            jsonl_on = bool(getattr(exec_cfg, "web_sessions_jsonl_enabled", False))
+            full_on = bool(getattr(exec_cfg, "log_full_sessions", False))
+            if not jsonl_on and not full_on:
+                return
+            log_path = get_data_dir() / "web_sessions.jsonl"
+            with self._io_lock:
+                if not log_path.exists():
+                    return
+                lines = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                updated = False
+                for idx in range(len(lines) - 1, -1, -1):
+                    raw_line = lines[idx].strip()
+                    if not raw_line:
+                        continue
+                    try:
+                        obj = json.loads(raw_line)
+                    except Exception:
+                        continue
+                    if isinstance(obj, dict) and obj.get("request_id") == request_id:
+                        obj["extracted_files"] = [str(f) for f in extracted_files]
+                        lines[idx] = json.dumps(obj, ensure_ascii=False)
+                        updated = True
+                        break
+                if updated:
+                    log_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        except Exception as exc:
+            logger.debug(f"[WebSessionInspector] JSONL extracted_files update skipped: {exc}")
 
     def _maybe_write_jsonl(self, entry: Dict[str, Any]) -> None:
         try:
@@ -272,13 +323,14 @@ class WebSessionInspector:
             if safe_entry.get("error"):
                 safe_entry["error"] = _mask_web_secrets(safe_entry["error"])
 
-            existing: List[str] = []
-            if log_path.exists():
-                existing = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
-            existing.append(json.dumps(safe_entry, ensure_ascii=False))
-            if len(existing) > max_lines:
-                existing = existing[-max_lines:]
-            log_path.write_text("\n".join(existing) + "\n", encoding="utf-8")
+            with self._io_lock:
+                existing: List[str] = []
+                if log_path.exists():
+                    existing = log_path.read_text(encoding="utf-8", errors="replace").splitlines()
+                existing.append(json.dumps(safe_entry, ensure_ascii=False))
+                if len(existing) > max_lines:
+                    existing = existing[-max_lines:]
+                log_path.write_text("\n".join(existing) + "\n", encoding="utf-8")
         except Exception as exc:
             logger.debug(f"[WebSessionInspector] JSONL write skipped: {exc}")
 

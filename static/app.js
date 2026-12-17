@@ -2457,27 +2457,160 @@ async function refreshIdeDiscovery() {
   } catch (e) {}
 }
 
+let _ollamaInstallTimer = null;
+
+function _stopOllamaInstallTimer() {
+  if (_ollamaInstallTimer) {
+    clearInterval(_ollamaInstallTimer);
+    _ollamaInstallTimer = null;
+  }
+}
+
+function _renderOllamaInstallState(st) {
+  const btn = document.getElementById('btn-install-ollama-service');
+  const cancelBtn = document.getElementById('btn-cancel-ollama-install');
+  const wrap = document.getElementById('ollama-install-progress-wrap');
+  const bar = document.getElementById('ollama-install-progress-bar');
+  const statusEl = document.getElementById('ollama-install-status');
+  if (!st) return;
+
+  const isActive = Boolean(st.active);
+  const instOk = st.install_ok !== undefined ? st.install_ok : st.ok;
+  const pct = Math.max(0, Math.min(100, Number(st.percent || 0)));
+  if (wrap) {
+    if (isActive || st.done || st.detail || st.error) {
+      wrap.classList.remove('hidden');
+    }
+  }
+  if (bar) {
+    bar.style.width = `${pct}%`;
+    if (st.done && instOk === false) {
+      bar.style.background = '#ef4444';
+    } else if (st.done && instOk === true) {
+      bar.style.background = '#10b981';
+    } else {
+      bar.style.background = 'var(--accent-indigo, #4f46e5)';
+    }
+  }
+  if (statusEl) {
+    const label = st.detail || st.error || (isActive ? 'Установка Ollama...' : '');
+    statusEl.textContent = label;
+  }
+  if (btn) {
+    btn.disabled = isActive;
+    if (isActive) {
+      if (st.stage === 'downloading') {
+        btn.textContent = `Скачивание ${Math.round(pct)}%...`;
+      } else if (st.stage === 'installing' || st.stage === 'winget') {
+        btn.textContent = `Установка ${Math.round(pct)}%...`;
+      } else {
+        btn.textContent = 'Установка Ollama...';
+      }
+    } else {
+      btn.textContent = 'Установить Ollama';
+      if (st.done && instOk) btn.classList.remove('btn-primary');
+    }
+  }
+  if (cancelBtn) {
+    if (isActive) cancelBtn.classList.remove('hidden');
+    else cancelBtn.classList.add('hidden');
+  }
+}
+
+async function syncOllamaInstallStatus() {
+  try {
+    const res = await fetch('/v1/ui/local-llm/install/status');
+    if (!res.ok) return;
+    const st = await res.json();
+    if (st && st.active) {
+      _renderOllamaInstallState(st);
+      _startOllamaInstallPolling();
+    }
+  } catch (e) {}
+}
+
+function _startOllamaInstallPolling() {
+  if (_ollamaInstallTimer) return;
+  _ollamaInstallTimer = setInterval(async () => {
+    try {
+      const res = await fetch('/v1/ui/local-llm/install/status');
+      if (!res.ok) return;
+      const st = await res.json();
+      _renderOllamaInstallState(st);
+      if (st.done) {
+        _stopOllamaInstallTimer();
+        const instOk = st.install_ok !== undefined ? st.install_ok : st.ok;
+        if (instOk) {
+          showToast(st.detail || 'Ollama установлена', 'success');
+          fetchSystemStatus();
+          fetchHardwareAdvisor(true);
+          fetchAccountsAndModels();
+        } else if (st.status === 'cancelled') {
+          showToast('Установка Ollama отменена', 'info');
+        } else {
+          showToast('Установка Ollama: ' + (st.error || st.detail || 'ошибка'), 'err');
+        }
+      }
+    } catch (e) {}
+  }, 500);
+}
+
 async function installOllamaService() {
   const btn = document.getElementById('btn-install-ollama-service');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = 'Установка Ollama...';
+    btn.textContent = 'Запуск установки...';
   }
+  _renderOllamaInstallState({
+    active: true,
+    done: false,
+    install_ok: null,
+    stage: 'checking',
+    percent: 2,
+    detail: 'Запуск загрузки и установки Ollama...',
+  });
   try {
-    const res = await fetch('/v1/ui/local-llm/install', { method: 'POST' });
+    const res = await fetch('/v1/ui/local-llm/install/start', { method: 'POST' });
     const d = await res.json();
     if (!res.ok || d.ok === false) {
       throw new Error(d.error || d.detail || `HTTP ${res.status}`);
     }
-    showToast(d.message || 'Ollama установлена', 'success');
-    fetchSystemStatus();
-  } catch (err) {
-    showToast('Установка Ollama: ' + err.message, 'err');
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = 'Установить Ollama';
+    _renderOllamaInstallState(d);
+    if (d.done) {
+      const instOk = d.install_ok !== undefined ? d.install_ok : d.ok;
+      if (instOk) {
+        showToast(d.detail || 'Ollama установлена', 'success');
+        fetchSystemStatus();
+        fetchHardwareAdvisor(true);
+      } else {
+        showToast('Установка Ollama: ' + (d.error || d.detail || 'ошибка'), 'err');
+      }
+      return;
     }
+    _startOllamaInstallPolling();
+  } catch (err) {
+    _stopOllamaInstallTimer();
+    _renderOllamaInstallState({
+      active: false,
+      done: true,
+      install_ok: false,
+      percent: 0,
+      detail: 'Ошибка: ' + err.message,
+      error: err.message,
+    });
+    showToast('Установка Ollama: ' + err.message, 'err');
+  }
+}
+
+async function cancelOllamaInstall() {
+  try {
+    const res = await fetch('/v1/ui/local-llm/install/cancel', { method: 'POST' });
+    const d = await res.json();
+    _stopOllamaInstallTimer();
+    _renderOllamaInstallState(d);
+    showToast('Установка Ollama отменена', 'info');
+  } catch (err) {
+    showToast('Не удалось отменить установку: ' + err.message, 'err');
   }
 }
 
@@ -2613,6 +2746,7 @@ async function fetchHardwareAdvisor(scanOllama = false) {
       const bothReady = Boolean(adv.coder_installed && adv.analyst_installed);
       btnEl.textContent = bothReady ? 'Установлено ✓ (переустановить)' : 'Установить выбранное';
     }
+    syncOllamaInstallStatus();
   } catch (e) {}
 }
 

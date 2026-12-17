@@ -134,6 +134,10 @@ class HybridOrchestrator:
         self._init_executor_model: str = self.executor_model
         self._init_reviewer_model: str = self.reviewer_model
 
+    def supports_native_image_attachments(self, model_id: str = "") -> bool:
+        """Chrome Bridge text sessions and local Ollama text endpoints do not send native binary image attachments."""
+        return False
+
     def resolve_model_id(self, requested_id: str) -> str:
         """Resolves dynamic aliases like 'tier:local-fast' to target model IDs."""
         req = (requested_id or "").strip().lower()

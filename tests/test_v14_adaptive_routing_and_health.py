@@ -294,7 +294,7 @@ def test_v14_observability_endpoints_and_version(tmp_path):
     from core.adaptive_router import adaptive_pre_tier0
     from core.mesh import mesh as global_mesh
 
-    assert __version__ == "1.5.0"
+    assert __version__ == "1.5.1"
     saved_pools = dict(global_mesh._pools)
     saved_web_pools = dict(global_mesh._web_pools)
     saved_health = dict(global_mesh._channel_health)
