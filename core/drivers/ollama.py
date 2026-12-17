@@ -3,6 +3,7 @@ Ollama Local Inference Driver for zero-copy-agent.
 Directly communicates with local Ollama runtime (http://127.0.0.1:11434).
 Zero cloud tokens, ultra-low latency, and 100% offline-ready.
 """
+import asyncio
 import json
 import os
 import re
@@ -15,10 +16,183 @@ from core.drivers.base import BaseDriver
 from core.providers import build_httpx_client_kwargs
 from core.log_collector import log_local_llm
 
+
+class LocalLLMRefusalError(RuntimeError):
+    """Raised when a local model emits a safety/capability refusal instead of code."""
+
+
+_REFUSAL_CODE_HINTS = (
+    "```",
+    "=== file:",
+    "def ",
+    "class ",
+    "function ",
+    "import ",
+    "export ",
+    "<!doctype",
+    "<html",
+)
+
+_LLM_REFUSAL_MARKERS = (
+    "i'm sorry, but i can't assist",
+    "i'm sorry, i can't assist",
+    "i cannot assist with that",
+    "i can't assist with that",
+    "i can't help with that",
+    "i cannot help with that",
+    "i apologize, but i cannot",
+    "i cannot fulfill this request",
+    "i can't fulfill this request",
+    "i'm just a language model",
+    "i am just a language model",
+    "as an ai",
+    "as a language model",
+    "i don't understand and can't answer",
+    "я не могу помочь с этим",
+    "извините, но я не могу",
+    "я просто языковая модель",
+    "я всего лишь языковая модель",
+    "как языковая модель",
+    "как искусственный интеллект",
+    "эта задача не для меня",
+    "эта задача мне не под силу",
+    "я не понимаю вас и не могу ответить",
+    "я вас не понимаю и не могу ответить",
+    "я не понимаю ваш запрос",
+    "я не могу выполнить этот запрос",
+    "я не могу ответить на этот запрос",
+    "я пока не умею",
+    "не могу помочь с этим запросом",
+)
+
+
+def _has_code_markers(text: str) -> bool:
+    low = str(text or "").lower()
+    if any(hint in low for hint in _REFUSAL_CODE_HINTS):
+        return True
+    stripped = str(text or "").strip()
+    if (stripped.startswith("{") and stripped.endswith("}")) or (stripped.startswith("[") and stripped.endswith("]")):
+        try:
+            parsed = json.loads(stripped)
+            if isinstance(parsed, (dict, list)) and len(parsed) > 0:
+                return True
+        except Exception:
+            pass
+    return False
+
+
+_EMBEDDING_MODEL_MARKERS: Tuple[str, ...] = (
+    "embed",
+    "nomic-embed",
+    "bge-",
+    "mxbai-embed",
+    "snowflake-arctic-embed",
+    "e5-",
+    "minilm",
+)
+
+
+def is_embedding_model(model_id: Optional[str]) -> bool:
+    """Returns True if model_id identifies an embedding-only model unsuitable for /api/chat."""
+    low = str(model_id or "").strip().lower()
+    if low.startswith("ollama/"):
+        low = low[len("ollama/"):]
+    if not low:
+        return False
+    return any(marker in low for marker in _EMBEDDING_MODEL_MARKERS)
+
+
+def detect_llm_refusal(text: str) -> Optional[str]:
+    """Detects short non-code/non-JSON LLM refusal boilerplate from local or web models."""
+    cleaned = str(text or "").strip()
+    if not cleaned or len(cleaned) >= 480 or _has_code_markers(cleaned):
+        return None
+    low = cleaned.lower()
+    for marker in _LLM_REFUSAL_MARKERS:
+        if marker in low:
+            return cleaned
+    return None
+
+
+def _inspect_ollama_start(
+    model: str,
+    prompt_text: str,
+    stage: str = "local_gpu",
+    role_tag: Optional[str] = None,
+) -> str:
+    req_id = f"ol-{uuid.uuid4().hex[:12]}"
+    try:
+        from core.browser_session import web_session_inspector
+        web_session_inspector.record_start(
+            req_id,
+            account="ollama",
+            model=model,
+            prompt_text=prompt_text,
+            stage=stage,
+            task_id=req_id,
+            channel="Local GPU",
+            contour="local:ollama",
+            role_tag=role_tag,
+            tier=0,
+        )
+    except Exception:
+        pass
+    return req_id
+
+
+def _inspect_ollama_finish(
+    req_id: str,
+    status: str,
+    duration_ms: int,
+    response_text: str = "",
+    error: Optional[str] = None,
+    tokens: Optional[int] = None,
+    model: Optional[str] = None,
+) -> None:
+    try:
+        from core.browser_session import web_session_inspector
+        web_session_inspector.record_finish(
+            req_id,
+            status=status,
+            duration_ms=duration_ms,
+            response_text=response_text,
+            error=error,
+            tokens=tokens,
+        )
+    except Exception:
+        pass
+    if model:
+        _record_local_health(model=model, success=(status == "done"), latency_ms=duration_ms, error=error)
+
+
+def _record_local_health(
+    *,
+    model: str,
+    success: bool,
+    latency_ms: Optional[float] = None,
+    error: Optional[str] = None,
+) -> None:
+    try:
+        from core.mesh import mesh
+        if hasattr(mesh, "record_channel_call"):
+            clean = str(model or "").strip()
+            norm = clean if clean.startswith("ollama/") else f"ollama/{clean}"
+            mesh.record_channel_call(
+                "local:ollama",
+                model=norm,
+                success=success,
+                latency_ms=latency_ms,
+                error=error,
+            )
+    except Exception:
+        pass
+
 class OllamaDriver(BaseDriver):
     def __init__(self, base_url: str = "http://127.0.0.1:11434"):
         super().__init__(page=None)
         clean = (base_url or "http://127.0.0.1:11434").rstrip("/")
+        if clean.lower().endswith("/v1"):
+            clean = clean[:-3].rstrip("/")
         if not clean.startswith("http://") and not clean.startswith("https://"):
             clean = f"http://{clean}"
         clean = clean.replace("://0.0.0.0", "://127.0.0.1")
@@ -26,9 +200,16 @@ class OllamaDriver(BaseDriver):
         self.default_model = "qwen2.5:0.5b"
         self.is_local = any(h in self.base_url for h in ("127.0.0.1", "localhost", "::1", "0.0.0.0"))
         self._proxy_mode = "direct" if self.is_local else "auto"
+        self.max_parallel = max(1, int(os.getenv("ZCA_OLLAMA_MAX_PARALLEL", "1")))
+        self._semaphore = asyncio.Semaphore(self.max_parallel)
 
-    async def is_authenticated(self) -> bool:
+    async def is_authenticated(self, force: bool = False) -> bool:
         """Returns True if local Ollama daemon is active and responsive."""
+        if not force:
+            from core.config import config as app_cfg, is_provider_enabled_by_policy
+            ok, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
+            if not ok:
+                return False
         try:
             tags_url = f"{self.base_url}/api/tags"
             kwargs = build_httpx_client_kwargs(self._proxy_mode, tags_url, 2.0)
@@ -38,8 +219,13 @@ class OllamaDriver(BaseDriver):
         except Exception:
             return False
 
-    async def list_models(self) -> List[str]:
+    async def list_models(self, force: bool = False, include_embeddings: bool = True) -> List[str]:
         """Returns list of models installed locally in Ollama."""
+        if not force:
+            from core.config import config as app_cfg, is_provider_enabled_by_policy
+            ok, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
+            if not ok:
+                return []
         try:
             tags_url = f"{self.base_url}/api/tags"
             kwargs = build_httpx_client_kwargs(self._proxy_mode, tags_url, 3.0)
@@ -48,39 +234,368 @@ class OllamaDriver(BaseDriver):
                 if r.status_code == 200:
                     data = r.json()
                     models = [m.get("name") for m in data.get("models", []) if m.get("name")]
+                    if not include_embeddings:
+                        models = [m for m in models if not is_embedding_model(m)]
                     return models
         except Exception as e:
             logging.debug(f"[OLLAMA] list_models check failed: {e}")
         return []
 
-    @staticmethod
-    def _build_ollama_options() -> Dict[str, Any]:
-        """Builds Ollama runtime options with safe num_ctx, num_predict, and low temperature for code."""
+    async def list_chat_models(self, force: bool = False) -> List[str]:
+        """Returns installed Ollama models suitable for /api/chat (strictly excluding embedding models)."""
+        return [m for m in await self.list_models(force=force, include_embeddings=True) if not is_embedding_model(m)]
+
+    async def embed(
+        self,
+        text: str,
+        model: str = "nomic-embed-text",
+        timeout: float = 0.8,
+        policy: Optional[Any] = None,
+    ) -> Optional[List[float]]:
+        """Computes text embedding via local Ollama /api/embeddings; strictly returns None in web_only."""
+        from core.config import config as app_cfg, is_provider_enabled_by_policy
+        ok, _ = is_provider_enabled_by_policy(
+            provider="ollama",
+            auth_type="local",
+            policy=policy if policy is not None else getattr(app_cfg, "execution", None),
+        )
+        if not ok:
+            return None
+        clean_model = str(model or "nomic-embed-text").strip()
+        if clean_model.startswith("ollama/"):
+            clean_model = clean_model[len("ollama/"):]
+        if not clean_model or not str(text or "").strip():
+            return None
+        url = f"{self.base_url}/api/embeddings"
+        kwargs = build_httpx_client_kwargs(self._proxy_mode, url, max(0.2, float(timeout)))
+        if self.is_local:
+            kwargs["trust_env"] = False
         try:
-            num_ctx = int(os.getenv("ZCA_OLLAMA_NUM_CTX", "16384"))
+            async with httpx.AsyncClient(**kwargs) as client:
+                r = await client.post(url, json={"model": clean_model, "prompt": str(text)})
+                if r.status_code != 200:
+                    return None
+                data = r.json()
+                emb = data.get("embedding")
+                if isinstance(emb, list) and emb:
+                    return [float(x) for x in emb]
+        except Exception as exc:
+            logging.debug(f"[OLLAMA] embed failed for {clean_model}: {exc}")
+        return None
+
+    async def classify_json(
+        self,
+        prompt: str,
+        model: str,
+        timeout: float = 0.8,
+        policy: Optional[Any] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Runs a tiny JSON-only local classification call via /api/chat; strictly returns None in web_only."""
+        from core.config import config as app_cfg, is_provider_enabled_by_policy
+        ok, _ = is_provider_enabled_by_policy(
+            provider="ollama",
+            auth_type="local",
+            policy=policy if policy is not None else getattr(app_cfg, "execution", None),
+        )
+        if not ok:
+            return None
+        clean_model = str(model or "").strip()
+        if clean_model.startswith("ollama/"):
+            clean_model = clean_model[len("ollama/"):]
+        if not clean_model:
+            return None
+        url = f"{self.base_url}/api/chat"
+        kwargs = build_httpx_client_kwargs(self._proxy_mode, url, max(0.2, float(timeout)))
+        if self.is_local:
+            kwargs["trust_env"] = False
+        payload = {
+            "model": clean_model,
+            "messages": [{"role": "user", "content": str(prompt)}],
+            "stream": False,
+            "format": "json",
+            "options": {"temperature": 0.0, "num_predict": 160},
+        }
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                r = await client.post(url, json=payload)
+                if r.status_code != 200:
+                    return None
+                data = r.json()
+                msg = data.get("message") or {}
+                raw_txt = str(msg.get("content") if isinstance(msg, dict) else data.get("response", "") or "").strip()
+                if not raw_txt:
+                    return None
+                obj = json.loads(raw_txt)
+                return obj if isinstance(obj, dict) else None
+        except Exception as exc:
+            logging.debug(f"[OLLAMA] classify_json failed for {clean_model}: {exc}")
+        return None
+
+    @staticmethod
+    def is_thinking_model(model: Optional[str]) -> bool:
+        """Detects reasoning/thinking models (e.g. deepseek-r1:14b) that emit <think> before content."""
+        low = str(model or "").lower()
+        return any(marker in low for marker in ("deepseek-r1", "qwq", "-r1:", "reasoning"))
+
+    @classmethod
+    def _build_ollama_options(cls, model: Optional[str] = None, max_tokens: Optional[int] = None) -> Dict[str, Any]:
+        """Builds Ollama runtime options with safe num_ctx, thinking-aware num_predict, and low temperature."""
+        try:
+            num_ctx = int(os.getenv("ZCA_OLLAMA_NUM_CTX", "8192"))
         except ValueError:
-            num_ctx = 16384
+            num_ctx = 8192
+        num_predict = int(max_tokens) if max_tokens and int(max_tokens) > 0 else 8192
+        if cls.is_thinking_model(model):
+            num_predict = max(num_predict, 2048)
         return {
             "num_ctx": num_ctx,
-            "num_predict": 8192,
+            "num_predict": num_predict,
             "temperature": 0.2,
         }
+
+    async def unload_model(self, model: str) -> bool:
+        """Unloads a model from Ollama VRAM immediately by sending keep_alive=0."""
+        from core.config import config as app_cfg, is_provider_enabled_by_policy
+        ok, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
+        if not ok:
+            return False
+        clean_model = (model or "").strip()
+        if clean_model.startswith("ollama/"):
+            clean_model = clean_model[len("ollama/"):]
+        if not clean_model:
+            return False
+
+        url = f"{self.base_url}/api/generate"
+        payload = {"model": clean_model, "prompt": "", "keep_alive": 0, "stream": False}
+        kwargs = build_httpx_client_kwargs(self._proxy_mode, url, 10.0)
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                r = await client.post(url, json=payload)
+                r.raise_for_status()
+            log_local_llm("INFO", f"[Ollama] Выгружена модель из VRAM: {clean_model} (keep_alive=0)")
+            return True
+        except Exception as exc:
+            log_local_llm("WARN", f"[Ollama] Не удалось выгрузить {clean_model}: {exc}")
+            return False
+
+    async def _pull_model_via_cli(
+        self,
+        clean_model: str,
+        progress_cb=None,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> bool:
+        """Fallback pull via `ollama pull <model>` CLI if HTTP /api/pull returned connection/HTTP error."""
+        import subprocess
+        import sys
+        from core.ollama_launcher import ollama_launcher
+
+        exe = ollama_launcher.find_executable()
+        if exe is None:
+            return False
+
+        env = os.environ.copy()
+        host_val = self.base_url.replace("http://", "").replace("https://", "").rstrip("/")
+        if host_val:
+            env.setdefault("OLLAMA_HOST", host_val)
+
+        kwargs: Dict[str, Any] = {
+            "stdout": asyncio.subprocess.PIPE,
+            "stderr": asyncio.subprocess.STDOUT,
+            "env": env,
+        }
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+
+        proc = None
+        try:
+            proc = await asyncio.create_subprocess_exec(str(exe), "pull", clean_model, **kwargs)
+            last_lines: List[str] = []
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                    raise asyncio.CancelledError("Download cancelled by user")
+                assert proc.stdout is not None
+                try:
+                    raw_line = await asyncio.wait_for(proc.stdout.readline(), timeout=1.0)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
+                if not raw_line:
+                    break
+                line = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", raw_line.decode("utf-8", errors="replace")).strip()
+                if not line:
+                    continue
+                last_lines.append(line)
+                last_lines = last_lines[-10:]
+                pct_m = re.search(r"(\d{1,3}(?:\.\d+)?)\s*%", line)
+                pct_f = min(100.0, float(pct_m.group(1))) if pct_m else 0.0
+                if progress_cb:
+                    progress_cb({
+                        "model": clean_model,
+                        "status": line[:80],
+                        "digest": "",
+                        "completed": 0,
+                        "total": 0,
+                        "percent": int(pct_f),
+                        "percent_float": pct_f,
+                        "speed_mb_s": 0.0,
+                    })
+            rc = await proc.wait()
+            if rc == 0:
+                if progress_cb:
+                    progress_cb({
+                        "model": clean_model,
+                        "status": "success",
+                        "digest": "",
+                        "completed": 1,
+                        "total": 1,
+                        "percent": 100,
+                        "percent_float": 100.0,
+                        "speed_mb_s": 0.0,
+                    })
+                log_local_llm("INFO", f"[Ollama] Модель установлена через CLI: {clean_model}")
+                return True
+            self.last_pull_error = f"CLI 'ollama pull {clean_model}' завершился с кодом {rc}: {' | '.join(last_lines[-3:])}"
+            return False
+        except asyncio.CancelledError:
+            self.last_pull_error = "Отменено пользователем"
+            raise
+        except Exception as exc:
+            self.last_pull_error = f"Ошибка CLI pull для '{clean_model}': {exc}"
+            return False
+
+    async def pull_model(
+        self,
+        model: str,
+        progress_cb=None,
+        cancel_event: Optional[asyncio.Event] = None,
+    ) -> bool:
+        """Pulls an Ollama model via streaming POST /api/pull with live progress, CLI fallback, and cancellation."""
+        self.last_pull_error: Optional[str] = None
+        clean_model = (model or "").strip()
+        if clean_model.startswith("ollama/"):
+            clean_model = clean_model[len("ollama/"):]
+        if not clean_model:
+            self.last_pull_error = "Пустое имя модели"
+            return False
+
+        clean_base = self.base_url.rstrip("/")
+        if clean_base.lower().endswith("/v1"):
+            clean_base = clean_base[:-3].rstrip("/")
+        url = f"{clean_base}/api/pull"
+        kwargs = build_httpx_client_kwargs(self._proxy_mode, url, 30.0)
+        kwargs["timeout"] = httpx.Timeout(connect=15.0, read=180.0, write=30.0, pool=15.0)
+        if self.is_local:
+            kwargs["trust_env"] = False
+        log_local_llm("INFO", f"[Ollama] Скачивание модели: {clean_model}")
+        t_prev = time.monotonic()
+        bytes_prev = 0
+        speed_mb_s = 0.0
+        saw_any_chunk = False
+        last_status_text = ""
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                async with client.stream("POST", url, json={"name": clean_model, "stream": True}) as resp:
+                    resp.raise_for_status()
+                    async for line in resp.aiter_lines():
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise asyncio.CancelledError("Download cancelled by user")
+                        if not line:
+                            continue
+                        try:
+                            chunk = json.loads(line)
+                        except Exception:
+                            continue
+                        saw_any_chunk = True
+                        if chunk.get("error"):
+                            raise RuntimeError(str(chunk["error"]))
+                        last_status_text = str(chunk.get("status") or last_status_text)
+                        total = int(chunk.get("total") or 0)
+                        completed = int(chunk.get("completed") or 0)
+                        pct_float = round((completed / total) * 100.0, 2) if total > 0 else (100.0 if last_status_text == "success" else 0.0)
+                        pct = int(pct_float)
+                        now_m = time.monotonic()
+                        dt = now_m - t_prev
+                        if dt >= 0.25 and completed >= bytes_prev:
+                            speed_mb_s = round(((completed - bytes_prev) / (1024 * 1024)) / dt, 2)
+                            t_prev = now_m
+                            bytes_prev = completed
+                        elif completed < bytes_prev:
+                            t_prev = now_m
+                            bytes_prev = completed
+                        if progress_cb:
+                            progress_cb({
+                                "model": clean_model,
+                                "status": chunk.get("status", "downloading"),
+                                "digest": str(chunk.get("digest") or "")[:19],
+                                "completed": completed,
+                                "total": total,
+                                "percent": pct,
+                                "percent_float": pct_float,
+                                "speed_mb_s": speed_mb_s,
+                            })
+            if not saw_any_chunk:
+                raise RuntimeError("Ollama завершила поток загрузки без данных")
+            log_local_llm("INFO", f"[Ollama] Модель установлена: {clean_model}")
+            return True
+        except asyncio.CancelledError:
+            self.last_pull_error = "Отменено пользователем"
+            log_local_llm("INFO", f"[Ollama] Скачивание отменено: {clean_model}")
+            raise
+        except httpx.ConnectError as exc:
+            self.last_pull_error = f"Нет связи с сервером Ollama ({self.base_url}): {exc}"
+            log_local_llm("WARN", f"[Ollama] {self.last_pull_error}; пробую CLI fallback")
+            if await self._pull_model_via_cli(clean_model, progress_cb=progress_cb, cancel_event=cancel_event):
+                return True
+            log_local_llm("ERROR", f"[Ollama] {self.last_pull_error}")
+            return False
+        except httpx.TimeoutException:
+            self.last_pull_error = f"Таймаут загрузки модели '{clean_model}' (сервер Ollama не присылал данные 180 с)"
+            log_local_llm("ERROR", f"[Ollama] {self.last_pull_error}")
+            return False
+        except httpx.HTTPStatusError as exc:
+            code = exc.response.status_code if exc.response is not None else 0
+            detail = ""
+            try:
+                detail = exc.response.text[:200] if exc.response is not None else ""
+            except Exception:
+                pass
+            self.last_pull_error = f"Ошибка Ollama HTTP {code} при загрузке '{clean_model}': {detail or exc}"
+            log_local_llm("WARN", f"[Ollama] {self.last_pull_error}; пробую CLI fallback")
+            if await self._pull_model_via_cli(clean_model, progress_cb=progress_cb, cancel_event=cancel_event):
+                return True
+            log_local_llm("ERROR", f"[Ollama] {self.last_pull_error}")
+            return False
+        except Exception as exc:
+            self.last_pull_error = str(exc)
+            log_local_llm("ERROR", f"[Ollama] Ошибка установки {clean_model}: {exc}")
+            return False
 
     async def send_prompt(
         self,
         prompt: str,
         model: Optional[str] = None,
         system_prompt: Optional[str] = None,
+        stage: str = "local_gpu",
+        role_tag: Optional[str] = None,
+        min_useful_chars: int = 0,
     ) -> str:
         """Non-streaming query to Ollama /api/chat with system+user roles to prevent premature EOS."""
         chosen_model = model or self.default_model
         if chosen_model.startswith("ollama/"):
             chosen_model = chosen_model[len("ollama/"):]
+        if is_embedding_model(chosen_model):
+            raise ValueError(f"Модель эмбеддингов '{chosen_model}' не поддерживает /api/chat (используйте /api/embeddings).")
 
         sys_msg = system_prompt or (
             "You are an expert senior software engineer. "
             "Always output complete, valid, production-ready code without truncation."
         )
+        keep_alive = os.getenv("ZCA_OLLAMA_KEEP_ALIVE", "10m")
         payload = {
             "model": chosen_model,
             "messages": [
@@ -88,28 +603,72 @@ class OllamaDriver(BaseDriver):
                 {"role": "user", "content": prompt},
             ],
             "stream": False,
-            "options": self._build_ollama_options(),
+            "keep_alive": keep_alive,
+            "options": self._build_ollama_options(model=chosen_model),
         }
         chat_url = f"{self.base_url}/api/chat"
         kwargs = build_httpx_client_kwargs(self._proxy_mode, chat_url, 600.0)
         t0 = time.monotonic()
+        insp_id = _inspect_ollama_start(
+            chosen_model,
+            f"[system]\n{sys_msg}\n\n[user]\n{prompt}",
+            stage=stage,
+            role_tag=role_tag,
+        )
         log_local_llm("INFO", f"[Ollama] Старт генерации (/api/chat) model={chosen_model}")
         try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                r = await client.post(chat_url, json=payload)
-                r.raise_for_status()
-                data = r.json()
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                eval_cnt = data.get("eval_count")
-                tok_part = f" tokens={eval_cnt}" if eval_cnt is not None else ""
-                log_local_llm("INFO", f"[Ollama] Готово model={chosen_model} duration={dur_ms}ms{tok_part}")
-                msg = data.get("message") or {}
-                content = msg.get("content") if isinstance(msg, dict) else None
-                if content is None:
-                    content = data.get("response", "")
-                return str(content or "").strip()
+            async with self._semaphore:
+                async with httpx.AsyncClient(**kwargs) as client:
+                    r = await client.post(chat_url, json=payload)
+                    r.raise_for_status()
+                    data = r.json()
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    eval_cnt = data.get("eval_count")
+                    tok_part = f" tokens={eval_cnt}" if eval_cnt is not None else ""
+                    log_local_llm("INFO", f"[Ollama] Готово model={chosen_model} duration={dur_ms}ms{tok_part}")
+                    msg = data.get("message") or {}
+                    content = msg.get("content") if isinstance(msg, dict) else None
+                    if content is None:
+                        content = data.get("response", "")
+                    out_txt = str(content or "").strip()
+                    refusal_msg = detect_llm_refusal(out_txt)
+                    if refusal_msg:
+                        _inspect_ollama_finish(
+                            insp_id,
+                            "refusal",
+                            dur_ms,
+                            response_text=out_txt,
+                            error=f"LLM refusal: {refusal_msg}",
+                            tokens=eval_cnt,
+                            model=chosen_model,
+                        )
+                        raise LocalLLMRefusalError(refusal_msg)
+                    if min_useful_chars > 0 and len(out_txt) < min_useful_chars and not _has_code_markers(out_txt):
+                        err_short = f"Ответ локальной модели слишком короткий ({len(out_txt)} < {min_useful_chars} симв.) без кода"
+                        _inspect_ollama_finish(
+                            insp_id,
+                            "error",
+                            dur_ms,
+                            response_text=out_txt,
+                            error=err_short,
+                            tokens=eval_cnt,
+                            model=chosen_model,
+                        )
+                        raise RuntimeError(err_short)
+                    _inspect_ollama_finish(
+                        insp_id,
+                        "done",
+                        dur_ms,
+                        response_text=out_txt,
+                        tokens=eval_cnt,
+                        model=chosen_model,
+                    )
+                    return out_txt
+        except LocalLLMRefusalError:
+            raise
         except Exception as exc:
             dur_ms = int((time.monotonic() - t0) * 1000)
+            _inspect_ollama_finish(insp_id, "error", dur_ms, error=str(exc), model=chosen_model)
             log_local_llm("ERROR", f"[Ollama] Ошибка model={chosen_model} duration={dur_ms}ms: {exc}")
             raise
 
@@ -292,17 +851,24 @@ class OllamaDriver(BaseDriver):
         model: Optional[str] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
+        stage: str = "local_gpu_chat",
+        role_tag: Optional[str] = None,
+        min_useful_chars: int = 0,
     ) -> Tuple[str, Optional[List[Dict[str, Any]]]]:
         """Non-streaming chat completion via Ollama /api/chat with native tools support."""
         chosen_model = model or self.default_model
         if chosen_model.startswith("ollama/"):
             chosen_model = chosen_model[len("ollama/"):]
+        if is_embedding_model(chosen_model):
+            raise ValueError(f"Модель эмбеддингов '{chosen_model}' не поддерживает /api/chat (используйте /api/embeddings).")
 
+        prep_msgs = self._prepare_chat_messages(messages)
+        prompt_for_log = "\n".join(f"[{m.get('role', 'user')}] {m.get('content', '')}" for m in prep_msgs)
         payload: Dict[str, Any] = {
             "model": chosen_model,
-            "messages": self._prepare_chat_messages(messages),
+            "messages": prep_msgs,
             "stream": False,
-            "options": self._build_ollama_options(),
+            "options": self._build_ollama_options(model=chosen_model),
         }
         if tools:
             payload["tools"] = tools
@@ -310,18 +876,60 @@ class OllamaDriver(BaseDriver):
         allowed_tool_names = self._extract_allowed_tool_names(tools) if tools else set()
         chat_url = f"{self.base_url}/api/chat"
         kwargs = build_httpx_client_kwargs(self._proxy_mode, chat_url, 600.0)
-        async with httpx.AsyncClient(**kwargs) as client:
-            r = await client.post(chat_url, json=payload)
-            r.raise_for_status()
-            data = r.json()
-            msg = data.get("message") or {}
-            content = str(msg.get("content") or "").strip()
-            tcs = self._normalize_ollama_tool_calls(msg.get("tool_calls"))
-            if not tcs and allowed_tool_names and content:
-                extracted = self._extract_tool_calls_from_text(content, allowed_tool_names)
-                if extracted:
-                    return "", extracted
-            return content, tcs
+        t0 = time.monotonic()
+        insp_id = _inspect_ollama_start(chosen_model, prompt_for_log, stage=stage, role_tag=role_tag)
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                r = await client.post(chat_url, json=payload)
+                r.raise_for_status()
+                data = r.json()
+                dur_ms = int((time.monotonic() - t0) * 1000)
+                eval_cnt = data.get("eval_count")
+                msg = data.get("message") or {}
+                content = str(msg.get("content") or "").strip()
+                tcs = self._normalize_ollama_tool_calls(msg.get("tool_calls"))
+                if not tcs and allowed_tool_names and content:
+                    extracted = self._extract_tool_calls_from_text(content, allowed_tool_names)
+                    if extracted:
+                        _inspect_ollama_finish(insp_id, "done", dur_ms, response_text=content, tokens=eval_cnt)
+                        return "", extracted
+                if not tcs:
+                    refusal_msg = detect_llm_refusal(content)
+                    if refusal_msg:
+                        _inspect_ollama_finish(
+                            insp_id,
+                            "refusal",
+                            dur_ms,
+                            response_text=content,
+                            error=f"LLM refusal: {refusal_msg}",
+                            tokens=eval_cnt,
+                        )
+                        raise LocalLLMRefusalError(refusal_msg)
+                    if min_useful_chars > 0 and len(content) < min_useful_chars and not _has_code_markers(content):
+                        err_short = f"Ответ локальной модели слишком короткий ({len(content)} < {min_useful_chars} симв.) без кода"
+                        _inspect_ollama_finish(
+                            insp_id,
+                            "error",
+                            dur_ms,
+                            response_text=content,
+                            error=err_short,
+                            tokens=eval_cnt,
+                        )
+                        raise RuntimeError(err_short)
+                _inspect_ollama_finish(
+                    insp_id,
+                    "done",
+                    dur_ms,
+                    response_text=content or json.dumps(tcs or [], ensure_ascii=False),
+                    tokens=eval_cnt,
+                )
+                return content, tcs
+        except LocalLLMRefusalError:
+            raise
+        except Exception as exc:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            _inspect_ollama_finish(insp_id, "error", dur_ms, error=str(exc))
+            raise
 
     async def send_chat_stream(
         self,
@@ -334,12 +942,16 @@ class OllamaDriver(BaseDriver):
         chosen_model = model or self.default_model
         if chosen_model.startswith("ollama/"):
             chosen_model = chosen_model[len("ollama/"):]
+        if is_embedding_model(chosen_model):
+            raise ValueError(f"Модель эмбеддингов '{chosen_model}' не поддерживает /api/chat (используйте /api/embeddings).")
 
+        prep_msgs = self._prepare_chat_messages(messages)
+        prompt_for_log = "\n".join(f"[{m.get('role', 'user')}] {m.get('content', '')}" for m in prep_msgs)
         payload: Dict[str, Any] = {
             "model": chosen_model,
-            "messages": self._prepare_chat_messages(messages),
+            "messages": prep_msgs,
             "stream": True,
-            "options": self._build_ollama_options(),
+            "options": self._build_ollama_options(model=chosen_model),
         }
         if tools:
             payload["tools"] = tools
@@ -355,6 +967,8 @@ class OllamaDriver(BaseDriver):
         ttft_ms: Optional[int] = None
         token_chunks = 0
         eval_count: Optional[int] = None
+        stream_collected: List[str] = []
+        insp_id = _inspect_ollama_start(chosen_model, prompt_for_log, stage="local_gpu_stream")
         log_local_llm("INFO", f"[Ollama] Старт стрима (/api/chat) model={chosen_model}")
         try:
             async with httpx.AsyncClient(**kwargs) as client:
@@ -387,6 +1001,7 @@ class OllamaDriver(BaseDriver):
                             if ttft_ms is None:
                                 ttft_ms = int((time.monotonic() - t0) * 1000)
                             token_chunks += 1
+                            stream_collected.append(token)
                             if buffering_state == "passthrough":
                                 yield token
                             elif buffering_state == "buffering":
@@ -413,12 +1028,21 @@ class OllamaDriver(BaseDriver):
                             break
             dur_ms = int((time.monotonic() - t0) * 1000)
             tok_total = eval_count if eval_count is not None else token_chunks
+            _inspect_ollama_finish(
+                insp_id,
+                "done",
+                dur_ms,
+                response_text="".join(stream_collected),
+                tokens=tok_total,
+                model=chosen_model,
+            )
             log_local_llm(
                 "INFO",
                 f"[Ollama] Стрим завершён model={chosen_model} ttft={ttft_ms or dur_ms}ms duration={dur_ms}ms tokens={tok_total}",
             )
         except Exception as exc:
             dur_ms = int((time.monotonic() - t0) * 1000)
+            _inspect_ollama_finish(insp_id, "error", dur_ms, error=str(exc), model=chosen_model)
             log_local_llm("ERROR", f"[Ollama] Ошибка стрима model={chosen_model} duration={dur_ms}ms: {exc}")
             raise
 
@@ -436,6 +1060,8 @@ class OllamaDriver(BaseDriver):
         chosen_model = model or self.default_model
         if chosen_model.startswith("ollama/"):
             chosen_model = chosen_model[len("ollama/"):]
+        if is_embedding_model(chosen_model):
+            raise ValueError(f"Модель эмбеддингов '{chosen_model}' не поддерживает /api/chat (используйте /api/embeddings).")
 
         payload = {
             "model": chosen_model,
@@ -447,22 +1073,36 @@ class OllamaDriver(BaseDriver):
                 {"role": "user", "content": prompt},
             ],
             "stream": True,
-            "options": self._build_ollama_options(),
+            "options": self._build_ollama_options(model=chosen_model),
         }
         chat_url = f"{self.base_url}/api/chat"
         kwargs = build_httpx_client_kwargs(self._proxy_mode, chat_url, 600.0)
-        async with httpx.AsyncClient(**kwargs) as client:
-            async with client.stream("POST", chat_url, json=payload) as response:
-                response.raise_for_status()
-                async for line in response.aiter_lines():
-                    if line:
-                        try:
-                            chunk = json.loads(line)
-                            msg = chunk.get("message") or {}
-                            token = msg.get("content") if isinstance(msg, dict) else chunk.get("response", "")
-                            if token:
-                                yield token
-                            if chunk.get("done", False):
-                                break
-                        except Exception:
-                            continue
+        t0 = time.monotonic()
+        insp_id = _inspect_ollama_start(chosen_model, prompt, stage="local_gpu_stream")
+        collected: List[str] = []
+        eval_cnt: Optional[int] = None
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                async with client.stream("POST", chat_url, json=payload) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if line:
+                            try:
+                                chunk = json.loads(line)
+                                if chunk.get("eval_count") is not None:
+                                    eval_cnt = chunk.get("eval_count")
+                                msg = chunk.get("message") or {}
+                                token = msg.get("content") if isinstance(msg, dict) else chunk.get("response", "")
+                                if token:
+                                    collected.append(token)
+                                    yield token
+                                if chunk.get("done", False):
+                                    break
+                            except Exception:
+                                continue
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            _inspect_ollama_finish(insp_id, "done", dur_ms, response_text="".join(collected), tokens=eval_cnt, model=chosen_model)
+        except Exception as exc:
+            dur_ms = int((time.monotonic() - t0) * 1000)
+            _inspect_ollama_finish(insp_id, "error", dur_ms, error=str(exc), model=chosen_model)
+            raise

@@ -201,11 +201,37 @@ async def test_ollama_driver_trust_env_false():
         assert isinstance(models, list)
 
 
-def test_ollama_auto_ping_endpoint():
+def test_ollama_auto_ping_endpoint(monkeypatch):
     """Verify pinging ollama-auto uses trust_env=False and returns 200 with online status."""
+    import httpx
     from fastapi.testclient import TestClient
     from main import app
+    from core.config import config as app_cfg, ExecutionProfile
     from core.healer import config_healer
+
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.WEB_LOCAL)
+    captured_kwargs = []
+
+    class _FakeResp:
+        status_code = 200
+
+        def json(self):
+            return {"models": [{"name": "qwen2.5-coder:14b"}]}
+
+    class _FakeAsyncClient:
+        def __init__(self, **kwargs):
+            captured_kwargs.append(kwargs)
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def get(self, url, **kwargs):
+            return _FakeResp()
+
+    monkeypatch.setattr(httpx, "AsyncClient", _FakeAsyncClient)
 
     config_healer.sync_discovered_models("ollama", ["qwen2.5-coder:14b"])
     client = TestClient(app)
@@ -216,4 +242,5 @@ def test_ollama_auto_ping_endpoint():
     assert data["status"] == "ok"
     assert "онлайн" in data["detail"].lower()
     assert data["latency_ms"] is not None
+    assert any(kw.get("trust_env") is False for kw in captured_kwargs)
 

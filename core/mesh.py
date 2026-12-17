@@ -8,6 +8,7 @@ import hashlib
 import json
 import logging
 import os
+import random
 import re
 import threading
 import time
@@ -150,9 +151,10 @@ def classify_rate_limit_429(
     if has_explicit_zero:
         return {
             "reason": "zero_quota",
-            "cooldown_seconds": 0.0,
-            "reset_at": None,
-            "detail": "0/0 Free Tier (нулевой лимит квоты)",
+            "state_class": "DENIED",
+            "cooldown_seconds": 3600.0,
+            "reset_at": ts + 3600.0,
+            "detail": "0/0 Free Tier (DENIED, retryDelay ignored)",
         }
 
     is_rpd = any(
@@ -163,23 +165,94 @@ def classify_rate_limit_429(
         secs, reset_ts = seconds_until_pacific_midnight(ts)
         return {
             "reason": "rpd_exhausted",
+            "state_class": "EXHAUSTED",
             "cooldown_seconds": secs,
             "reset_at": reset_ts,
-            "detail": "Исчерпан суточный лимит (RPD, сброс в 00:00 PT)",
+            "detail": "Исчерпан суточный лимит (EXHAUSTED, сброс в 00:00 PT)",
         }
 
     eff_delay = retry_delay if retry_delay is not None else (retry_after if retry_after is not None else 60.0)
     return {
         "reason": "rpm_cooldown",
+        "state_class": "COOLDOWN",
         "cooldown_seconds": float(eff_delay),
         "reset_at": ts + float(eff_delay),
-        "detail": f"Минутный лимит (RPM/TPM, пауза {int(round(eff_delay))}s)",
+        "detail": f"Минутный лимит (COOLDOWN, пауза {int(round(eff_delay))}s)",
     }
 
 
-def _key_fingerprint(account_id: str, key: str) -> str:
+def validate_api_key(
+    api_key: Optional[str],
+    protocol: Optional[str] = None,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> Tuple[bool, str]:
+    """Validates API key format without rejecting modern Google AI Studio AQ.* keys."""
+    raw = "" if api_key is None else str(api_key)
+    clean = raw.strip()
+    if not clean:
+        return False, "empty_key"
+    if len(clean) < 4:
+        return False, "key_too_short"
+    if any(ch.isspace() for ch in clean):
+        return False, "whitespace_in_key"
+    low = clean.lower()
+    if low in ("your-api-key", "your_api_key", "changeme", "placeholder", "example", "none", "null") or low.startswith("your-"):
+        return False, "placeholder_key"
+    return True, "ok"
+
+
+def is_valid_google_api_key(
+    api_key: Optional[str],
+    protocol: Optional[str] = None,
+    provider: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> bool:
+    """Checks API key validity (accepts both AIza* and AQ.* Google AI Studio tokens)."""
+    ok, _ = validate_api_key(api_key, protocol=protocol, provider=provider, base_url=base_url)
+    return ok
+
+
+def resolve_pool_key(
+    provider: Optional[str],
+    protocol: Optional[str] = None,
+    base_url: Optional[str] = None,
+) -> str:
+    """Maps per-slot provider names (e.g. api1..api6 with protocol=gemini) to a shared QuotaMesh pool."""
+    prov_low = str(provider or "").strip().lower()
+    proto_low = str(protocol or "").strip().lower()
+    url_low = str(base_url or "").strip().lower()
+
+    if (
+        prov_low in ("gemini", "google")
+        or proto_low == "gemini"
+        or "generativelanguage.googleapis.com" in url_low
+    ):
+        return "gemini"
+    if prov_low in ("openai", "chatgpt"):
+        return "openai"
+    return prov_low or proto_low or "custom"
+
+
+def _mask_key_preview(key: str) -> str:
+    clean = str(key or "").strip()
+    if len(clean) > 10:
+        return f"{clean[:6]}...{clean[-4:]}"
+    return "***" if clean else ""
+
+
+def _key_fingerprint(account_id: str, key: str, project_id: Optional[str] = None) -> str:
+    scope = str(project_id or account_id or "").strip()
     digest = hashlib.sha256(key.encode("utf-8", errors="ignore")).hexdigest()[:16]
-    return f"{account_id}:{digest}"
+    return f"{scope}:{digest}"
+
+
+def _project_model_key(project_id: Optional[str], account_id: str, key: str, model: str) -> str:
+    scope = str(project_id or "").strip() or _key_fingerprint(account_id, key)
+    return f"{scope}::{model.strip().lower()}"
+
+
+DENIED_BACKOFF_SCHEDULE_S = (3600.0, 21600.0, 86400.0)  # 1h -> 6h -> 24h
 
 
 DEFAULT_FREE_TIER_LIMITS: Dict[str, Dict[str, int]] = {
@@ -214,6 +287,14 @@ class KeyState:
         self.zero_quota_models: Set[str] = set()
         self.total_requests = 0
         self.total_successes = 0
+        self.total_failures = 0
+        self.provider: str = ""
+        self.project_id: Optional[str] = None
+        self.status_class: str = "HEALTHY"
+        self.denied_models: Dict[str, Dict[str, Any]] = {}
+        self.last_error: Optional[str] = None
+        self.last_http_status: Optional[int] = None
+        self.last_error_at: Optional[float] = None
         self.ewma_ms: Optional[float] = None
         self.rpm_limit: Optional[int] = None
         self.quota_limits: Dict[str, Dict[str, int]] = {}
@@ -324,16 +405,48 @@ class KeyState:
             self.ewma_ms = round(alpha * float(latency_ms) + (1.0 - alpha) * self.ewma_ms, 1)
 
     def is_healthy(self, model: Optional[str] = None) -> bool:
+        if getattr(self, "status_class", "HEALTHY") == "INVALID_KEY":
+            return False
         now = time.time()
         if now < self.tripped_until:
             return False
         if model:
             norm_m = model.strip().lower()
-            if norm_m in self.zero_quota_models:
+            denied_info = getattr(self, "denied_models", {}).get(norm_m)
+            if isinstance(denied_info, dict):
+                if now < float(denied_info.get("until", 0.0)):
+                    return False
+            elif norm_m in self.zero_quota_models:
                 return False
             if norm_m and now < self.model_cooldowns.get(norm_m, 0.0):
                 return False
         return True
+
+    def mark_denied(self, model: str, now_ts: Optional[float] = None, detail: str = "") -> float:
+        """Marks (project, model) as DENIED with 1h -> 6h -> 24h exponential backoff (ignoring retryDelay)."""
+        norm_m = (model or "").strip().lower()
+        if not norm_m:
+            return 0.0
+        now = time.time() if now_ts is None else float(now_ts)
+        prev = self.denied_models.get(norm_m) or {}
+        attempts = int(prev.get("attempts", 0)) + 1
+        idx = min(attempts - 1, len(DENIED_BACKOFF_SCHEDULE_S) - 1)
+        backoff_s = DENIED_BACKOFF_SCHEDULE_S[idx]
+        until = now + backoff_s
+        self.denied_models[norm_m] = {
+            "attempts": attempts,
+            "until": until,
+            "detail": detail or "0/0 Free Tier (DENIED)",
+        }
+        self.zero_quota_models.add(norm_m)
+        self.model_cooldown_reasons[norm_m] = {
+            "reason": "zero_quota",
+            "state_class": "DENIED",
+            "until": until,
+            "reset_at": until,
+            "detail": detail or f"DENIED ({int(backoff_s // 3600)}h backoff)",
+        }
+        return until
 
     def trip(self, cooldown_seconds: float = 300.0):
         self.tripped_until = time.time() + cooldown_seconds
@@ -404,15 +517,23 @@ class QuotaMesh:
         self._index: Dict[str, int] = {}
         self._web_pools: Dict[str, List[KeyState]] = {}
         self._web_index: Dict[str, int] = {}
+        self._provider_aliases: Dict[str, str] = {}
+        self._rejected_tokens: List[Dict[str, Any]] = []
+        self._disabled_accounts: List[Dict[str, Any]] = []
         self._lock = threading.Lock()
+        from core.config import get_data_dir, is_isolated_workspace_active
         if state_path is not None:
             self._state_path: Path = state_path
-        elif os.getenv("ZCA_DATA_DIR", "").strip():
-            from core.config import get_data_dir
+        elif is_isolated_workspace_active():
             self._state_path = get_data_dir() / "quota_state.json"
         else:
             self._state_path = get_runtime_cwd() / "quota_state.json"
         self._persisted_rpd_usage: Dict[str, Dict[str, Any]] = {}
+        self._persisted_denied_quotas: Dict[str, Dict[str, Any]] = {}
+        self._persisted_invalid_keys: Dict[str, Dict[str, Any]] = {}
+        self._persisted_rpd_exhausted: Dict[str, str] = {}
+        self._channel_cooldowns: Dict[str, Dict[str, Any]] = {}
+        self._channel_health: Dict[str, Dict[str, Any]] = {}
         self._persisted_zero_quota: Dict[str, List[str]] = self._load_persisted_state()
         self._bridge_usage: Dict[str, Any] = {
             "status": "unknown",
@@ -435,6 +556,44 @@ class QuotaMesh:
                     for fp, entry in rpd_raw.items()
                     if isinstance(entry, dict) and entry.get("day") == today_pt and isinstance(entry.get("counts"), dict)
                 }
+            dq_raw = raw.get("denied_quotas", {})
+            if isinstance(dq_raw, dict):
+                self._persisted_denied_quotas = {
+                    str(k): v for k, v in dq_raw.items() if isinstance(v, dict)
+                }
+            ik_raw = raw.get("invalid_keys", {})
+            if isinstance(ik_raw, dict):
+                self._persisted_invalid_keys = {
+                    str(k): v for k, v in ik_raw.items() if isinstance(v, dict)
+                }
+            re_raw = raw.get("rpd_exhausted", {})
+            if isinstance(re_raw, dict):
+                self._persisted_rpd_exhausted = {
+                    str(k): str(v) for k, v in re_raw.items() if str(v) == today_pt
+                }
+            cc_raw = raw.get("channel_cooldowns", {})
+            if isinstance(cc_raw, dict):
+                now_ts = time.time()
+                self._channel_cooldowns = {
+                    str(k).strip().lower(): v
+                    for k, v in cc_raw.items()
+                    if isinstance(v, dict) and float(v.get("until_ts", 0.0) or 0.0) > now_ts
+                }
+            ch_raw = raw.get("channel_health", {})
+            if isinstance(ch_raw, dict):
+                loaded_health: Dict[str, Dict[str, Any]] = {}
+                for hk, hv in ch_raw.items():
+                    if not isinstance(hv, dict):
+                        continue
+                    rec = dict(hv)
+                    rec["half_open_probe_in_flight"] = False
+                    norm_hk = str(hk).strip().lower()
+                    rec_ch = str(rec.get("channel") or norm_hk.rsplit(":", 1)[0] if ":" in norm_hk else norm_hk).strip().lower()
+                    rec_model = rec.get("model")
+                    if not self._is_valid_channel_model_pair(rec_ch, rec_model):
+                        continue
+                    loaded_health[norm_hk] = rec
+                self._channel_health = loaded_health
             zq = raw.get("zero_quota", {})
             if isinstance(zq, dict):
                 return {str(k): [str(m).strip().lower() for m in v if m] for k, v in zq.items() if isinstance(v, list)}
@@ -447,7 +606,12 @@ class QuotaMesh:
             self._state_path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "zero_quota": self._persisted_zero_quota,
+                "denied_quotas": self._persisted_denied_quotas,
+                "invalid_keys": self._persisted_invalid_keys,
+                "rpd_exhausted": self._persisted_rpd_exhausted,
                 "rpd_usage": self._persisted_rpd_usage,
+                "channel_cooldowns": self._channel_cooldowns,
+                "channel_health": self._channel_health,
                 "updated_at": time.time(),
             }
             tmp_path = self._state_path.with_name(f"{self._state_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
@@ -456,20 +620,68 @@ class QuotaMesh:
         except Exception as e:
             logger.debug(f"[QuotaMesh] Failed to save quota_state.json: {e}")
 
-    def sync_active_accounts(self, accounts: List[Any]):
+    def _resolve_pool_name(self, provider: str) -> str:
+        """Resolves provider/account alias (e.g. api1..api6 or google) to canonical pool key."""
+        prov_low = str(provider or "").strip().lower()
+        if prov_low in self._pools:
+            return prov_low
+        if prov_low in getattr(self, "_provider_aliases", {}):
+            return self._provider_aliases[prov_low]
+        if prov_low == "google" and "gemini" in self._pools:
+            return "gemini"
+        if prov_low == "gemini" and "google" in self._pools:
+            return "google"
+        if prov_low == "chatgpt" and "openai" in self._pools:
+            return "openai"
+        return prov_low
+
+    def sync_active_accounts(self, accounts: List[Any], execution_policy: Optional[Any] = None):
         """Atomically synchronizes registered and active provider keys and web sessions preserving health state."""
+        from core.config import is_provider_enabled_by_policy
+
         with self._lock:
+            self._rejected_tokens = []
+            self._disabled_accounts = []
             new_pools: Dict[str, List[KeyState]] = {}
             new_web_pools: Dict[str, List[KeyState]] = {}
+            new_aliases: Dict[str, str] = {}
             active_fps: Set[str] = set()
 
             for acc in accounts:
                 status = getattr(acc, "status", "active")
-                if status != "active":
-                    continue
                 provider = getattr(acc, "provider", "").lower()
                 auth_type = getattr(acc, "auth_type", "api_key")
                 acc_id = getattr(acc, "id", "")
+                acc_protocol = getattr(acc, "protocol", None) or "openai_compatible"
+                acc_base_url = getattr(acc, "base_url", None)
+                acc_enabled = getattr(acc, "enabled", True)
+
+                if status != "active" or acc_enabled is False:
+                    self._disabled_accounts.append({
+                        "account_id": acc_id or provider,
+                        "provider": provider,
+                        "auth_type": auth_type,
+                        "reason": "disabled_by_config" if acc_enabled is False else f"status:{status}",
+                    })
+                    continue
+
+                if execution_policy is not None:
+                    allowed, policy_reason = is_provider_enabled_by_policy(
+                        provider=provider,
+                        auth_type=auth_type,
+                        protocol=acc_protocol,
+                        base_url=acc_base_url,
+                        policy=execution_policy,
+                        account_enabled=acc_enabled,
+                    )
+                    if not allowed:
+                        self._disabled_accounts.append({
+                            "account_id": acc_id or provider,
+                            "provider": provider,
+                            "auth_type": auth_type,
+                            "reason": policy_reason,
+                        })
+                        continue
 
                 api_key = getattr(acc, "api_key", None)
                 if api_key and str(api_key).strip():
@@ -477,15 +689,33 @@ class QuotaMesh:
                     acc_protocol = getattr(acc, "protocol", None) or "openai_compatible"
                     acc_base_url = getattr(acc, "base_url", None)
                     acc_proxy = getattr(acc, "proxy", None) or "auto"
+                    is_ok, reject_reason = validate_api_key(clean_key, protocol=acc_protocol, provider=provider, base_url=acc_base_url)
+                    if not is_ok:
+                        logger.warning(f"[QuotaMesh] Skipping invalid API key ({reject_reason}) for account '{acc_id or provider}'.")
+                        self._rejected_tokens.append({
+                            "account_id": acc_id or provider,
+                            "provider": provider,
+                            "masked_key": _mask_key_preview(clean_key),
+                            "reason": reject_reason,
+                        })
+                        continue
+                    pool_key = resolve_pool_key(provider, protocol=acc_protocol, base_url=acc_base_url)
+                    if provider and provider != pool_key:
+                        new_aliases[provider] = pool_key
+                    if acc_id and acc_id.strip().lower() != pool_key:
+                        new_aliases[acc_id.strip().lower()] = pool_key
                     acc_models = [
                         getattr(m, "id", m) if not isinstance(m, str) else m
                         for m in (getattr(acc, "models", []) or [])
                         if getattr(m, "status", "active") == "active"
                     ]
-                    if provider not in new_pools:
-                        new_pools[provider] = []
+                    if pool_key not in new_pools:
+                        new_pools[pool_key] = []
                     existing_state = next(
-                        (k for k in self._pools.get(provider, []) if k.key == clean_key and k.account_id == acc_id),
+                        (
+                            k for k in (self._pools.get(pool_key, []) + self._pools.get(provider, []))
+                            if k.key == clean_key and k.account_id == acc_id
+                        ),
                         None
                     )
                     if existing_state:
@@ -493,6 +723,7 @@ class QuotaMesh:
                         existing_state.base_url = acc_base_url
                         existing_state.proxy = acc_proxy
                         existing_state.models = acc_models
+                        existing_state.provider = provider or pool_key
                         ks = existing_state
                     else:
                         ks = KeyState(
@@ -504,17 +735,39 @@ class QuotaMesh:
                             proxy=acc_proxy,
                             models=acc_models,
                         )
-                    fp = _key_fingerprint(acc_id, clean_key)
+                        ks.provider = provider or pool_key
+                    ks.project_id = getattr(acc, "project_id", None)
+                    fp = _key_fingerprint(acc_id, clean_key, project_id=ks.project_id)
                     active_fps.add(fp)
+                    if fp in getattr(self, "_persisted_invalid_keys", {}):
+                        ik_info = self._persisted_invalid_keys[fp]
+                        ks.status_class = "INVALID_KEY"
+                        ks.tripped_until = float("inf")
+                        ks.last_http_status = ik_info.get("http_status")
+                        ks.last_error = ik_info.get("detail") or "INVALID_KEY"
                     for zq_m in self._persisted_zero_quota.get(fp, []):
                         ks.mark_zero_quota(zq_m)
+                    scope_prefix = f"{str(ks.project_id or '').strip() or fp}::"
+                    now_ts = time.time()
+                    for pmk, dq_info in getattr(self, "_persisted_denied_quotas", {}).items():
+                        if pmk.startswith(scope_prefix) and isinstance(dq_info, dict):
+                            m_name = pmk[len(scope_prefix):]
+                            ks.denied_models[m_name] = dict(dq_info)
+                            if now_ts < float(dq_info.get("until", 0.0)):
+                                ks.zero_quota_models.add(m_name)
                     today_pt = get_pacific_day_key()
+                    for pmk, exh_day in getattr(self, "_persisted_rpd_exhausted", {}).items():
+                        if pmk.startswith(scope_prefix) and exh_day == today_pt:
+                            m_name = pmk[len(scope_prefix):]
+                            ks._rpd_exhausted_day[m_name] = today_pt
+                            _, reset_ts = seconds_until_pacific_midnight(now_ts)
+                            ks.trip_model(m_name, seconds=max(60.0, reset_ts - now_ts), reason="rpd_exhausted", reset_at=reset_ts)
                     rpd_entry = self._persisted_rpd_usage.get(fp)
                     if isinstance(rpd_entry, dict) and rpd_entry.get("day") == today_pt:
                         for m_key, cnt_val in (rpd_entry.get("counts") or {}).items():
                             if m_key not in ks._model_rpd_counts:
                                 ks._model_rpd_counts[m_key] = (today_pt, int(cnt_val))
-                    new_pools[provider].append(ks)
+                    new_pools[pool_key].append(ks)
 
                 elif auth_type == "browser_session":
                     acc_models = [
@@ -535,6 +788,7 @@ class QuotaMesh:
 
             self._pools = new_pools
             self._web_pools = new_web_pools
+            self._provider_aliases = new_aliases
             for prov in new_pools:
                 if prov not in self._index:
                     self._index[prov] = 0
@@ -566,6 +820,77 @@ class QuotaMesh:
                         ks.mark_zero_quota(zq_m)
                     self._pools[provider_name].append(ks)
 
+    def get_pool_health(self) -> Dict[str, Any]:
+        """Returns structured health of API key pools, web pools, per-key statuses, and rejected tokens."""
+        with self._lock:
+            now = time.time()
+            api_summary: Dict[str, Dict[str, int]] = {}
+            key_statuses: List[Dict[str, Any]] = []
+            for prov, pool in self._pools.items():
+                healthy = sum(1 for s in pool if s.is_healthy())
+                api_summary[prov] = {
+                    "total": len(pool),
+                    "healthy": healthy,
+                    "cooldown": max(0, len(pool) - healthy),
+                }
+                for s in pool:
+                    is_ok = s.is_healthy()
+                    rem_s = max(0, int(round(s.tripped_until - now))) if not is_ok and s.tripped_until not in (0.0, float("inf")) and s.tripped_until > now else 0
+                    key_statuses.append({
+                        "account_id": s.account_id,
+                        "provider": getattr(s, "provider", "") or prov,
+                        "pool": prov,
+                        "masked_key": _mask_key_preview(s.key),
+                        "status": "healthy" if is_ok else getattr(s, "status_class", "cooldown").lower(),
+                        "state_class": "HEALTHY" if is_ok else getattr(s, "status_class", "COOLDOWN"),
+                        "reason": None if is_ok else (s.last_error or "cooldown"),
+                        "http_status": s.last_http_status,
+                        "cooldown_remaining_s": rem_s,
+                        "total_requests": s.total_requests,
+                        "total_successes": s.total_successes,
+                        "total_failures": getattr(s, "total_failures", 0),
+                    })
+            for rej in getattr(self, "_rejected_tokens", []):
+                key_statuses.append({
+                    "account_id": rej.get("account_id"),
+                    "provider": rej.get("provider"),
+                    "pool": None,
+                    "masked_key": rej.get("masked_key", ""),
+                    "status": "rejected",
+                    "reason": rej.get("reason", "rejected"),
+                    "http_status": None,
+                    "cooldown_remaining_s": 0,
+                    "total_requests": 0,
+                    "total_successes": 0,
+                    "total_failures": 0,
+                })
+            web_summary: Dict[str, Dict[str, int]] = {}
+            for prov, pool in self._web_pools.items():
+                healthy = sum(1 for s in pool if s.is_healthy())
+                web_summary[prov] = {
+                    "total": len(pool),
+                    "healthy": healthy,
+                    "cooldown": max(0, len(pool) - healthy),
+                }
+            return {
+                "api_pools": api_summary,
+                "web_pools": web_summary,
+                "rejected_tokens": list(getattr(self, "_rejected_tokens", [])),
+                "disabled_accounts": list(getattr(self, "_disabled_accounts", [])),
+                "key_statuses": key_statuses,
+            }
+
+    def get_account_health(self, account_id: str) -> Optional[Dict[str, Any]]:
+        """Returns QuotaMesh status detail for a specific account_id."""
+        target = str(account_id or "").strip()
+        if not target:
+            return None
+        health = self.get_pool_health()
+        for ks in health.get("key_statuses", []):
+            if ks.get("account_id") == target:
+                return ks
+        return None
+
     def get_active_key_state(
         self,
         provider: str,
@@ -573,7 +898,7 @@ class QuotaMesh:
         model: Optional[str] = None,
     ) -> Optional[KeyState]:
         """Returns the next healthy KeyState using thread-safe round-robin, or None if all keys are in cooldown."""
-        provider_name = provider.lower()
+        provider_name = self._resolve_pool_name(provider)
         eff_model = model or model_id
         with self._lock:
             pool = self._pools.get(provider_name, [])
@@ -618,6 +943,12 @@ class QuotaMesh:
     def get_active_web_account(self, provider: str) -> Optional[str]:
         """Returns the next healthy browser_session account ID using thread-safe round-robin, or None."""
         provider_name = provider.lower()
+        contour = self._provider_to_contour(provider_name)
+        in_contour_cd, _ = self.is_contour_in_cooldown(contour)
+        if in_contour_cd:
+            logger.warning(f"[QuotaMesh] Contour '{contour}' is in cooldown; skipping '{provider_name}' web accounts.")
+            return None
+
         with self._lock:
             pool = self._web_pools.get(provider_name, [])
             if not pool:
@@ -628,7 +959,7 @@ class QuotaMesh:
             for i in range(n):
                 idx = (start_idx + i) % n
                 state = pool[idx]
-                if state.is_healthy():
+                if state.is_healthy() and not self._is_contour_key_in_cooldown_locked(contour, account_id=state.account_id)[0]:
                     self._web_index[provider_name] = (idx + 1) % n
                     state.mark_request()
                     return state.account_id
@@ -636,9 +967,206 @@ class QuotaMesh:
         logger.warning(f"[QuotaMesh] All web accounts for '{provider_name}' are in cooldown.")
         return None
 
+    def has_web_pool(self, provider: str) -> bool:
+        """Returns True if at least one browser_session account is registered for provider."""
+        provider_name = str(provider or "").strip().lower()
+        with self._lock:
+            return bool(self._web_pools.get(provider_name))
+
+    @staticmethod
+    def _provider_to_contour(provider: str) -> str:
+        prov = str(provider or "").strip().lower()
+        if prov in ("aistudio-web", "aistudio", "aistudio_web", "google:aistudio"):
+            return "google:aistudio"
+        if prov in ("gemini", "gemini-web", "google", "google:gemini-web"):
+            return "google:gemini-web"
+        if prov in ("ollama", "local:ollama"):
+            return "local:ollama"
+        return f"{prov or 'external'}:web"
+
+    @staticmethod
+    def _is_valid_channel_model_pair(channel: str, model: Optional[str]) -> bool:
+        """Prevents mismatched fallback/phantom health keys such as local:ollama:gemini-3.8-flash."""
+        if not model:
+            return True
+        ch = str(channel or "").strip().lower()
+        m = str(model or "").strip().lower()
+        if not m:
+            return True
+        if ch == "local:ollama" or ch.startswith("ollama"):
+            if m.startswith("ollama/"):
+                return True
+            cloud_prefixes = (
+                "gemini-",
+                "gemma-",
+                "claude-",
+                "gpt-",
+                "grok-",
+                "o1-",
+                "o3-",
+                "o4-",
+                "antigravity",
+                "lyria-",
+                "genie-",
+                "genie_",
+            )
+            if m.startswith(cloud_prefixes):
+                return False
+            return True
+        if ch.startswith(("google:", "aistudio", "gemini-web", "api:")) or ch in (
+            "gemini",
+            "google",
+            "anthropic",
+            "openai",
+            "deepseek",
+            "qwen",
+            "grok",
+        ):
+            if m.startswith("ollama/"):
+                return False
+        return True
+
+    @staticmethod
+    def _channel_aliases(channel: str) -> Tuple[str, ...]:
+        ch = str(channel or "").strip().lower()
+        if ch in ("aistudio-web", "google:aistudio"):
+            return ("aistudio-web", "google:aistudio")
+        if ch in ("gemini-web", "google:gemini-web", "gemini"):
+            return ("google:gemini-web", "gemini-web")
+        return (ch,) if ch else ()
+
+    def _is_contour_key_in_cooldown_locked(
+        self,
+        contour: str,
+        account_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        now = float(now_ts if now_ts is not None else time.time())
+        from core.config import normalize_model_id
+        aliases = self._channel_aliases(contour)
+        acc = str(account_id or "").strip().lower()
+        norm_m = normalize_model_id(model_id) if model_id else ""
+
+        keys_to_check: List[str] = list(aliases)
+        for base in aliases:
+            if acc:
+                keys_to_check.append(f"{base}:{acc}")
+            if norm_m:
+                keys_to_check.append(f"{base}:{norm_m}")
+            if acc and norm_m:
+                keys_to_check.append(f"{base}:{acc}:{norm_m}")
+
+        expired: List[str] = []
+        matched_reason: Optional[str] = None
+        for key in keys_to_check:
+            entry = self._channel_cooldowns.get(key)
+            if not entry:
+                continue
+            until = float(entry.get("until_ts", 0.0) or 0.0)
+            if now < until:
+                matched_reason = str(entry.get("reason") or "cooldown")
+                break
+            expired.append(key)
+
+        if expired:
+            for k in expired:
+                self._channel_cooldowns.pop(k, None)
+            self._save_persisted_state()
+        return (matched_reason is not None), matched_reason
+
+    def mark_contour_cooldown(
+        self,
+        contour: str,
+        cooldown_seconds: Optional[float] = None,
+        reason: str = "",
+        account_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+    ) -> float:
+        """Marks an isolated contour (or contour+account / contour+account+model) in persisted cooldown."""
+        from core.config import normalize_model_id
+        base = str(contour or "").strip().lower()
+        if not base:
+            return 0.0
+        parts = [base]
+        if account_id and str(account_id).strip():
+            parts.append(str(account_id).strip().lower())
+        if model_id and str(model_id).strip():
+            norm_m = normalize_model_id(model_id)
+            if norm_m:
+                parts.append(norm_m)
+        return self.mark_channel_cooldown(":".join(parts), cooldown_seconds=cooldown_seconds, reason=reason)
+
+    def is_contour_in_cooldown(
+        self,
+        contour: str,
+        account_id: Optional[str] = None,
+        model_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Checks persisted cooldown for contour / account / model without conflating isolated contours."""
+        c = str(contour or "").strip().lower()
+        if not c:
+            return False, None
+        with self._lock:
+            return self._is_contour_key_in_cooldown_locked(c, account_id=account_id, model_id=model_id, now_ts=now_ts)
+
+    def is_web_account_in_cooldown(
+        self,
+        provider: str,
+        account_id: str,
+        model_id: Optional[str] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Synchronized cooldown check across KeyState health and persisted contour/account/model cooldowns."""
+        prov = str(provider or "").strip().lower()
+        acc = str(account_id or "").strip()
+        contour = self._provider_to_contour(prov)
+        with self._lock:
+            in_cd, cd_reason = self._is_contour_key_in_cooldown_locked(contour, account_id=acc or None, model_id=model_id)
+            if in_cd:
+                return True, cd_reason
+            for state in self._web_pools.get(prov, []):
+                if state.account_id == acc and not state.is_healthy(model_id):
+                    rem = max(1, int(round(state.tripped_until - time.time()))) if state.tripped_until > time.time() else 0
+                    return True, f"account '{acc}' circuit breaker ({rem}s)"
+        return False, None
+
+    def is_model_available(self, model_id: str) -> bool:
+        """Returns True if model_id is not blocked and has an active healthy API key or web account."""
+        from core.config import is_model_blocked
+        from core.drivers.ollama import is_embedding_model
+        if not model_id or is_model_blocked(model_id) or is_embedding_model(model_id):
+            return False
+        low = str(model_id).strip().lower()
+        if low.startswith("ollama/"):
+            return True
+        with self._lock:
+            if any(k in low for k in ("nano-banana", "lyria")):
+                return not self._is_contour_key_in_cooldown_locked("google:aistudio", model_id=model_id)[0]
+            if not self._pools and not self._web_pools:
+                return not self._is_contour_key_in_cooldown_locked("google:aistudio", model_id=model_id)[0]
+            for pool in self._pools.values():
+                for st in pool:
+                    if st.is_healthy(model_id):
+                        if not st.models or any(str(m).strip().lower() == low for m in st.models):
+                            return True
+            for prov, pool in self._web_pools.items():
+                contour = self._provider_to_contour(prov)
+                in_c_cd, _ = self._is_contour_key_in_cooldown_locked(contour, model_id=model_id)
+                if in_c_cd:
+                    continue
+                for st in pool:
+                    if st.is_healthy(model_id) and not self._is_contour_key_in_cooldown_locked(
+                        contour, account_id=st.account_id, model_id=model_id
+                    )[0]:
+                        if not st.models or any(str(m).strip().lower() == low for m in st.models):
+                            return True
+        return False
+
     def record_web_success(self, provider: str, account_id: str, latency_ms: Optional[float] = None):
         """Marks web account request success."""
         provider_name = provider.lower()
+        contour = self._provider_to_contour(provider_name)
         with self._lock:
             pool = self._web_pools.get(provider_name, [])
             for state in pool:
@@ -648,18 +1176,65 @@ class QuotaMesh:
                         state.record_latency(latency_ms)
                     state.reset()
                     break
+            acc_key = f"{contour}:{str(account_id or '').strip().lower()}"
+            removed = False
+            for k in list(self._channel_cooldowns.keys()):
+                if k == acc_key or k.startswith(f"{acc_key}:"):
+                    self._channel_cooldowns.pop(k, None)
+                    removed = True
+            if removed:
+                self._save_persisted_state()
+            self._record_channel_call_locked(
+                contour,
+                model=None,
+                success=True,
+                latency_ms=latency_ms,
+                save=False,
+            )
+            self._save_persisted_state()
 
-    def record_web_failure(self, provider: str, account_id: str):
-        """Records error on web account and trips breaker after repeated failures."""
+    def record_web_failure(
+        self,
+        provider: str,
+        account_id: str,
+        cooldown_seconds: Optional[float] = None,
+        reason: str = "",
+        model_id: Optional[str] = None,
+    ):
+        """Records error on web account and trips breaker + persisted contour cooldown on timeout or repeated failures."""
         provider_name = provider.lower()
+        contour = self._provider_to_contour(provider_name)
+        tripped_dur: Optional[float] = None
         with self._lock:
             pool = self._web_pools.get(provider_name, [])
             for state in pool:
                 if state.account_id == account_id:
                     state.consecutive_failures += 1
-                    if state.consecutive_failures >= 3:
-                        state.trip(cooldown_seconds=120.0)
+                    if cooldown_seconds is not None and float(cooldown_seconds) > 0:
+                        tripped_dur = float(cooldown_seconds)
+                        state.trip(cooldown_seconds=tripped_dur)
+                    elif state.consecutive_failures >= 3:
+                        tripped_dur = 120.0
+                        state.trip(cooldown_seconds=tripped_dur)
                     break
+            self._record_channel_call_locked(
+                contour,
+                model=model_id,
+                success=False,
+                error=reason or "web_failure",
+                base_cooldown_sec=float(tripped_dur or 120.0),
+                trip_immediately=bool(cooldown_seconds is not None and float(cooldown_seconds) > 0),
+                save=False,
+            )
+            self._save_persisted_state()
+        if tripped_dur is not None and account_id:
+            self.mark_contour_cooldown(
+                contour,
+                cooldown_seconds=tripped_dur,
+                reason=reason or "web_failure",
+                account_id=account_id,
+                model_id=model_id,
+            )
 
     def record_success(
         self,
@@ -670,24 +1245,36 @@ class QuotaMesh:
         tokens: Optional[int] = None,
     ):
         """Marks request success, updates token usage, and resets failure/model cooldown state."""
-        provider_name = provider.lower()
+        provider_name = self._resolve_pool_name(provider)
         with self._lock:
             pool = self._pools.get(provider_name, [])
             for state in pool:
                 if state.key == key:
                     state.total_successes += 1
+                    state.status_class = "HEALTHY"
+                    state.last_error = None
+                    state.last_http_status = None
+                    state.last_error_at = None
                     if latency_ms is not None:
                         state.record_latency(latency_ms)
                     if tokens is not None and model:
                         state.record_tokens(model, tokens)
                     state.reset(model=model)
                     break
+            api_contour = self._provider_to_contour(provider_name) if provider_name in ("gemini", "google", "aistudio-web") else f"api:{provider_name}"
+            self._record_channel_call_locked(
+                api_contour,
+                model=model,
+                success=True,
+                latency_ms=latency_ms,
+                save=True,
+            )
 
     def record_usage(self, provider: str, key: str, model: Optional[str], tokens: int):
         """Records token consumption for sliding TPM counter."""
         if not tokens or tokens <= 0 or not model:
             return
-        provider_name = provider.lower()
+        provider_name = self._resolve_pool_name(provider)
         with self._lock:
             for state in self._pools.get(provider_name, []):
                 if state.key == key:
@@ -715,11 +1302,16 @@ class QuotaMesh:
             logger.info(f"[QuotaMesh] Ignoring HTTP 404 for '{provider}/{model or '*'}' (key remains active).")
             return
 
-        provider_name = provider.lower()
+        provider_name = self._resolve_pool_name(provider)
         with self._lock:
             pool = self._pools.get(provider_name, [])
             for state in pool:
                 if state.key == key:
+                    state.total_failures = getattr(state, "total_failures", 0) + 1
+                    state.last_http_status = status_code
+                    state.last_error_at = time.time()
+                    err_snippet = (str(response_text or "").strip().replace("\n", " "))[:180]
+                    state.last_error = err_snippet or (f"HTTP {status_code}" if status_code else "request_failed")
                     if status_code == 429:
                         info = classify_rate_limit_429(
                             body_text=response_text,
@@ -727,19 +1319,24 @@ class QuotaMesh:
                             response_json=response_json,
                         )
                         reason = info["reason"]
+                        state.status_class = info.get("state_class", "COOLDOWN")
                         if model:
+                            norm_m = model.strip().lower()
+                            pmk = _project_model_key(getattr(state, "project_id", None), state.account_id, state.key, norm_m)
                             if reason == "zero_quota":
-                                state.mark_zero_quota(model, detail=info["detail"])
-                                fp = _key_fingerprint(state.account_id, state.key)
-                                norm_m = model.strip().lower()
+                                state.mark_denied(norm_m, detail=info["detail"])
+                                self._persisted_denied_quotas[pmk] = dict(state.denied_models[norm_m])
+                                fp = _key_fingerprint(state.account_id, state.key, project_id=getattr(state, "project_id", None))
                                 lst = self._persisted_zero_quota.setdefault(fp, [])
                                 if norm_m not in lst:
                                     lst.append(norm_m)
-                                    self._save_persisted_state()
+                                self._save_persisted_state()
                             else:
-                                norm_m = model.strip().lower()
                                 if reason == "rpd_exhausted":
-                                    state._rpd_exhausted_day[norm_m] = get_pacific_day_key()
+                                    today_pt = get_pacific_day_key()
+                                    state._rpd_exhausted_day[norm_m] = today_pt
+                                    self._persisted_rpd_exhausted[pmk] = today_pt
+                                    self._save_persisted_state()
                                 else:
                                     state._rpm_exhausted_until[norm_m] = time.time() + max(1.0, float(info["cooldown_seconds"]))
                                 state.trip_model(
@@ -752,13 +1349,46 @@ class QuotaMesh:
                         else:
                             secs = info["cooldown_seconds"] if info["cooldown_seconds"] > 0 else 60.0
                             state.trip(cooldown_seconds=secs)
-                    elif status_code in (402, 401, 403):
-                        state.trip(cooldown_seconds=300.0)
+                    elif status_code in (401, 403):
+                        state.status_class = "INVALID_KEY"
+                        state.tripped_until = float("inf")
+                        fp = _key_fingerprint(state.account_id, state.key, project_id=getattr(state, "project_id", None))
+                        self._persisted_invalid_keys[fp] = {
+                            "account_id": state.account_id,
+                            "http_status": status_code,
+                            "detail": state.last_error or f"HTTP {status_code}",
+                        }
+                        self._save_persisted_state()
+                        logger.warning(f"[QuotaMesh] Key '{state.account_id}' marked INVALID_KEY (HTTP {status_code}).")
+                    elif status_code == 402:
+                        state.status_class = "EXHAUSTED"
+                        state.trip(cooldown_seconds=3600.0)
+                    elif status_code in (503, 529):
+                        import random
+                        state.status_class = "DEGRADED"
+                        state.consecutive_failures += 1
+                        if model:
+                            norm_m = model.strip().lower()
+                            d_key, d_cnt = state._model_rpd_counts.get(norm_m, (get_pacific_day_key(), 0))
+                            if d_cnt > 0:
+                                state._model_rpd_counts[norm_m] = (d_key, d_cnt - 1)
+                        jitter = random.uniform(1.0, 5.0)
+                        state.trip(cooldown_seconds=20.0 + jitter)
                     else:
+                        state.status_class = "DEGRADED"
                         state.consecutive_failures += 1
                         if state.consecutive_failures >= 3:
                             state.trip(cooldown_seconds=120.0)
                     break
+            api_contour = self._provider_to_contour(provider_name) if provider_name in ("gemini", "google", "aistudio-web") else f"api:{provider_name}"
+            self._record_channel_call_locked(
+                api_contour,
+                model=model,
+                success=False,
+                error=err_snippet or (f"HTTP {status_code}" if status_code else "request_failed"),
+                trip_immediately=(status_code in (401, 402, 403)),
+                save=True,
+            )
 
     report_failure = record_failure
 
@@ -1023,6 +1653,602 @@ class QuotaMesh:
                         })
         return accounts
 
+    def mark_channel_cooldown(
+        self,
+        channel: str,
+        cooldown_seconds: Optional[float] = None,
+        reason: str = "",
+    ) -> float:
+        """Places an execution channel (e.g. aistudio-web) in persisted cooldown (default 15-60 min)."""
+        ch = str(channel or "").strip().lower()
+        if not ch:
+            return 0.0
+        dur = float(cooldown_seconds) if cooldown_seconds is not None else random.uniform(900.0, 3600.0)
+        dur = max(1.0, dur)
+        now = time.time()
+        with self._lock:
+            self._channel_cooldowns[ch] = {
+                "until_ts": now + dur,
+                "reason": str(reason or "rate_limit")[:300],
+                "cooldown_seconds": dur,
+                "updated_at": now,
+            }
+            self._save_persisted_state()
+        logger.warning(f"[QuotaMesh] Channel '{ch}' placed in cooldown for {int(dur)}s ({reason})")
+        return dur
+
+    def is_channel_in_cooldown(self, channel: str, now_ts: Optional[float] = None) -> Tuple[bool, Optional[str]]:
+        """Returns (True, reason) if channel or its canonical contour cooldown is active, cleaning expired entries automatically."""
+        ch = str(channel or "").strip().lower()
+        if not ch:
+            return False, None
+        now = float(now_ts if now_ts is not None else time.time())
+        candidates = self._channel_aliases(ch) or (ch,)
+        expired: List[str] = []
+        matched: Optional[str] = None
+        with self._lock:
+            for key in candidates:
+                entry = self._channel_cooldowns.get(key)
+                if not entry:
+                    continue
+                until = float(entry.get("until_ts", 0.0) or 0.0)
+                if now < until:
+                    matched = str(entry.get("reason") or "cooldown")
+                    break
+                expired.append(key)
+            if expired:
+                for key in expired:
+                    self._channel_cooldowns.pop(key, None)
+                self._save_persisted_state()
+        return (matched is not None), matched
+
+    def is_channel_model_in_cooldown(
+        self,
+        channel: str,
+        model_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """Checks channel-level and optional channel:model cooldown keys."""
+        in_cd, reason = self.is_channel_in_cooldown(channel, now_ts=now_ts)
+        if in_cd:
+            return True, reason
+        if model_id:
+            from core.config import normalize_model_id
+            norm = normalize_model_id(model_id)
+            if norm:
+                for base in (self._channel_aliases(channel) or (str(channel or "").strip().lower(),)):
+                    in_m_cd, m_reason = self.is_channel_in_cooldown(f"{base}:{norm}", now_ts=now_ts)
+                    if in_m_cd:
+                        return True, m_reason
+        return False, None
+
+    def clear_channel_cooldown(self, channel: str) -> None:
+        ch = str(channel or "").strip().lower()
+        prefixes = set(self._channel_aliases(ch))
+        if ch:
+            prefixes.add(ch)
+        with self._lock:
+            removed = False
+            for k in list(self._channel_cooldowns.keys()):
+                if any(k == p or k.startswith(f"{p}:") for p in prefixes):
+                    self._channel_cooldowns.pop(k, None)
+                    removed = True
+            if removed:
+                self._save_persisted_state()
+
+    def clear_all_channel_cooldowns(self) -> int:
+        with self._lock:
+            cnt = len(self._channel_cooldowns)
+            if cnt:
+                self._channel_cooldowns.clear()
+                self._save_persisted_state()
+            return cnt
+
+    def get_channel_cooldowns(self, now_ts: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        """Returns active persisted channel cooldowns from quota_state.json for dashboard diagnostics."""
+        now = float(now_ts if now_ts is not None else time.time())
+        active: Dict[str, Dict[str, Any]] = {}
+        expired: List[str] = []
+        with self._lock:
+            for ch, entry in list(self._channel_cooldowns.items()):
+                until = float(entry.get("until_ts", 0.0) or 0.0)
+                if now < until:
+                    active[ch] = {
+                        "channel": ch,
+                        "until_ts": until,
+                        "remaining_sec": max(1, int(round(until - now))),
+                        "reason": str(entry.get("reason") or "cooldown"),
+                        "cooldown_seconds": float(entry.get("cooldown_seconds", 0.0) or 0.0),
+                    }
+                else:
+                    expired.append(ch)
+            if expired:
+                for ch in expired:
+                    self._channel_cooldowns.pop(ch, None)
+                self._save_persisted_state()
+        return active
+
+    @staticmethod
+    def _health_key(channel: str, model: Optional[str] = None) -> str:
+        ch = str(channel or "unknown").strip().lower()
+        if model:
+            return f"{ch}:{str(model).strip().lower()}"
+        return ch
+
+    @staticmethod
+    def _percentile(values: List[float], pct: float) -> Optional[float]:
+        if not values:
+            return None
+        ordered = sorted(float(v) for v in values)
+        if len(ordered) == 1:
+            return round(ordered[0], 1)
+        idx = (len(ordered) - 1) * (pct / 100.0)
+        lo = int(idx)
+        hi = min(len(ordered) - 1, lo + 1)
+        frac = idx - lo
+        return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac, 1)
+
+    def _get_or_init_health_locked(self, channel: str, model: Optional[str] = None) -> Dict[str, Any]:
+        key = self._health_key(channel, model)
+        rec = self._channel_health.get(key)
+        if rec is None:
+            rec = {
+                "key": key,
+                "channel": str(channel or "unknown").strip().lower(),
+                "model": str(model).strip().lower() if model else None,
+                "latencies_ms": [],
+                "outcomes": [],
+                "parse_results": [],
+                "quota_ratio": 1.0,
+                "cb_state": "CLOSED",
+                "consecutive_failures": 0,
+                "trip_count": 0,
+                "open_until": 0.0,
+                "half_open_probe_in_flight": False,
+                "last_error": None,
+                "updated_at": time.time(),
+            }
+            self._channel_health[key] = rec
+        return rec
+
+    def _record_channel_call_locked(
+        self,
+        channel: str,
+        *,
+        model: Optional[str] = None,
+        success: bool,
+        latency_ms: Optional[float] = None,
+        error: Optional[str] = None,
+        quota_ratio: Optional[float] = None,
+        failure_threshold: int = 3,
+        base_cooldown_sec: float = 120.0,
+        trip_immediately: bool = False,
+        now_ts: Optional[float] = None,
+        save: bool = True,
+    ) -> Dict[str, Any]:
+        if not self._is_valid_channel_model_pair(channel, model):
+            logger.debug(f"[QuotaMesh] Skipping mismatched channel/model health record: {channel}:{model}")
+            return {}
+        now = float(now_ts if now_ts is not None else time.time())
+        rec = self._get_or_init_health_locked(channel, model=model)
+        outcomes = list(rec.get("outcomes") or [])
+        outcomes.append(bool(success))
+        rec["outcomes"] = outcomes[-20:]
+        if latency_ms is not None and float(latency_ms) >= 0:
+            lats = list(rec.get("latencies_ms") or [])
+            lats.append(round(float(latency_ms), 1))
+            rec["latencies_ms"] = lats[-20:]
+        if quota_ratio is not None:
+            rec["quota_ratio"] = max(0.0, min(1.0, float(quota_ratio)))
+        rec["updated_at"] = now
+
+        if success:
+            rec["consecutive_failures"] = 0
+            rec["trip_count"] = 0
+            rec["open_until"] = 0.0
+            rec["half_open_probe_in_flight"] = False
+            rec["cb_state"] = "CLOSED"
+            rec["last_error"] = None
+        else:
+            rec["consecutive_failures"] = int(rec.get("consecutive_failures") or 0) + 1
+            rec["last_error"] = str(error or "failure")[:200]
+            was_half_open = rec.get("cb_state") == "HALF_OPEN"
+            if was_half_open or trip_immediately or rec["consecutive_failures"] >= max(1, int(failure_threshold)):
+                trips = int(rec.get("trip_count") or 0)
+                backoff = min(900.0, max(1.0, float(base_cooldown_sec)) * (2 ** min(trips, 3)))
+                rec["cb_state"] = "OPEN"
+                rec["open_until"] = now + backoff
+                rec["trip_count"] = trips + 1
+                rec["half_open_probe_in_flight"] = False
+        if save:
+            self._save_persisted_state()
+        return dict(rec)
+
+    def record_channel_call(
+        self,
+        channel: str,
+        *,
+        model: Optional[str] = None,
+        success: bool,
+        latency_ms: Optional[float] = None,
+        error: Optional[str] = None,
+        quota_ratio: Optional[float] = None,
+        failure_threshold: int = 3,
+        base_cooldown_sec: float = 120.0,
+        trip_immediately: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Records call latency/outcome for rolling-window Health Score and Circuit Breaker state."""
+        with self._lock:
+            return self._record_channel_call_locked(
+                channel,
+                model=model,
+                success=success,
+                latency_ms=latency_ms,
+                error=error,
+                quota_ratio=quota_ratio,
+                failure_threshold=failure_threshold,
+                base_cooldown_sec=base_cooldown_sec,
+                trip_immediately=trip_immediately,
+                now_ts=now_ts,
+                save=True,
+            )
+
+    def record_parse_outcome(
+        self,
+        channel: str,
+        model: Optional[str],
+        *,
+        clean_parse: bool,
+    ) -> None:
+        """Tracks valid `=== FILE: ... ===` / clean code extraction rate in rolling window."""
+        if not self._is_valid_channel_model_pair(channel, model):
+            logger.debug(f"[QuotaMesh] Skipping mismatched parse outcome: {channel}:{model}")
+            return
+        with self._lock:
+            rec = self._get_or_init_health_locked(channel, model=model)
+            parses = list(rec.get("parse_results") or [])
+            parses.append(bool(clean_parse))
+            rec["parse_results"] = parses[-20:]
+            rec["updated_at"] = time.time()
+            self._save_persisted_state()
+
+    def evaluate_circuit_breaker(
+        self,
+        key: str,
+        *,
+        acquire_probe: bool = False,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, str]:
+        """Evaluates CLOSED/OPEN/HALF_OPEN transition and enforces single-probe HALF_OPEN execution."""
+        now = float(now_ts if now_ts is not None else time.time())
+        norm_key = str(key or "").strip().lower()
+        with self._lock:
+            rec = self._channel_health.get(norm_key)
+            if not rec:
+                return True, "CLOSED"
+            state = str(rec.get("cb_state") or "CLOSED").upper()
+            open_until = float(rec.get("open_until") or 0.0)
+            if state == "OPEN":
+                if now < open_until:
+                    return False, "OPEN"
+                rec["cb_state"] = "HALF_OPEN"
+                rec["half_open_probe_in_flight"] = bool(acquire_probe)
+                self._save_persisted_state()
+                return True, "HALF_OPEN"
+            if state == "HALF_OPEN":
+                if rec.get("half_open_probe_in_flight"):
+                    return False, "HALF_OPEN"
+                if acquire_probe:
+                    rec["half_open_probe_in_flight"] = True
+                    self._save_persisted_state()
+                return True, "HALF_OPEN"
+            return True, "CLOSED"
+
+    def _compute_health_score_locked(self, rec: Optional[Dict[str, Any]], now: float) -> float:
+        if not rec:
+            return 85.0
+        state = str(rec.get("cb_state") or "CLOSED").upper()
+        open_until = float(rec.get("open_until") or 0.0)
+        if state == "OPEN" and now < open_until:
+            return 0.0
+        outcomes = list(rec.get("outcomes") or [])
+        if not outcomes and state == "CLOSED":
+            return 85.0
+        succ_rate = (sum(1 for x in outcomes if x) / len(outcomes)) if outcomes else 0.85
+        parses = list(rec.get("parse_results") or [])
+        parse_rate = (sum(1 for x in parses if x) / len(parses)) if parses else succ_rate
+        lats = list(rec.get("latencies_ms") or [])
+        p50 = self._percentile(lats, 50.0) if lats else None
+        if p50 is None:
+            lat_factor = 0.85
+        else:
+            lat_factor = max(0.15, min(1.0, 1.0 - (max(0.0, p50 - 1500.0) / 60000.0)))
+        quota_ratio = float(rec.get("quota_ratio") if rec.get("quota_ratio") is not None else 1.0)
+        score = 100.0 * (0.45 * succ_rate + 0.25 * parse_rate + 0.15 * lat_factor + 0.15 * quota_ratio)
+        if state == "HALF_OPEN" or (state == "OPEN" and now >= open_until):
+            score = min(score, 45.0)
+        return round(max(0.0, min(100.0, score)), 1)
+
+    def _lookup_candidate_health_locked(
+        self,
+        model_id: str,
+        channel: Optional[str],
+        now: float,
+    ) -> Tuple[float, str]:
+        m_low = str(model_id or "").strip().lower()
+        ch_low = str(channel or "").strip().lower()
+        candidates_rec: List[Dict[str, Any]] = []
+        if ch_low:
+            exact = self._channel_health.get(f"{ch_low}:{m_low}")
+            if exact:
+                candidates_rec.append(exact)
+            ch_only = self._channel_health.get(ch_low)
+            if ch_only and not exact:
+                candidates_rec.append(ch_only)
+        for hk, rec in self._channel_health.items():
+            if rec.get("model") == m_low or hk.endswith(f":{m_low}"):
+                if rec not in candidates_rec:
+                    candidates_rec.append(rec)
+        if not candidates_rec:
+            return 85.0, "CLOSED"
+        # Use best matching record when multiple channels exist for a model, preferring exact channel match first
+        best = candidates_rec[0]
+        state = str(best.get("cb_state") or "CLOSED").upper()
+        if state == "OPEN" and now >= float(best.get("open_until") or 0.0):
+            state = "HALF_OPEN"
+        return self._compute_health_score_locked(best, now), state
+
+    def rank_candidates_by_health(
+        self,
+        candidates: List[str],
+        *,
+        channel: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> List[str]:
+        """Ranks model candidates by live Health Score while preserving BLOCKED_PAID_MODELS, embeddings ban, and deprecated ordering."""
+        from core.config import is_model_blocked
+        from core.drivers.ollama import is_embedding_model
+        now = float(now_ts if now_ts is not None else time.time())
+        clean = [m for m in candidates if m and not is_model_blocked(m) and not is_embedding_model(m)]
+        if len(clean) <= 1:
+            return clean
+        with self._lock:
+            scored: List[Tuple[int, float, int, str, str]] = []
+            for idx, m in enumerate(clean):
+                score, cb_state = self._lookup_candidate_health_locked(m, channel=channel, now=now)
+                in_cd = self._is_contour_key_in_cooldown_locked(
+                    self._provider_to_contour(channel or ""),
+                    model_id=m,
+                    now_ts=now,
+                )[0]
+                is_open = 1 if (cb_state == "OPEN" or in_cd) else 0
+                scored.append((is_open, -score, idx, m, cb_state))
+        non_open = [item for item in scored if item[0] == 0]
+        pool = non_open if non_open else scored
+        pool.sort(key=lambda it: (it[0], it[1], it[2]))
+        return [it[3] for it in pool]
+
+    def _get_contour_cooldown_info_locked(
+        self,
+        contour: str,
+        model_id: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> Tuple[bool, int, Optional[str]]:
+        """Checks active contour/model cooldowns and exhausted web pools for CB synchronization."""
+        now = float(now_ts if now_ts is not None else time.time())
+        from core.config import normalize_model_id
+
+        c_low = str(contour or "").strip().lower()
+        if not c_low:
+            return False, 0, None
+        aliases = self._channel_aliases(c_low) or (c_low,)
+        norm_m = normalize_model_id(model_id) if model_id else ""
+
+        keys_to_check: List[str] = list(aliases)
+        if norm_m:
+            for base in aliases:
+                keys_to_check.append(f"{base}:{norm_m}")
+
+        max_rem = 0
+        matched_reason: Optional[str] = None
+        for k in keys_to_check:
+            entry = self._channel_cooldowns.get(k)
+            if not entry:
+                continue
+            until = float(entry.get("until_ts", 0.0) or 0.0)
+            if now < until:
+                rem = max(1, int(round(until - now)))
+                if rem > max_rem:
+                    max_rem = rem
+                    matched_reason = str(entry.get("reason") or "cooldown")
+
+        # Also check web pool exhaustion if web accounts exist for this contour
+        web_prov = "gemini" if any(a in ("google:gemini-web", "gemini-web") for a in aliases) else (
+            "aistudio-web" if any(a in ("google:aistudio", "aistudio-web") for a in aliases) else ""
+        )
+        if web_prov and self._web_pools.get(web_prov):
+            pool = self._web_pools[web_prov]
+            any_ready = False
+            pool_rem = 0
+            pool_reason: Optional[str] = None
+            for st in pool:
+                acc_cd, acc_r = self._is_contour_key_in_cooldown_locked(c_low, account_id=st.account_id, model_id=model_id, now_ts=now)
+                st_healthy = st.is_healthy(model_id) and not acc_cd
+                if st_healthy:
+                    any_ready = True
+                    break
+                if st.tripped_until > now:
+                    pool_rem = max(pool_rem, max(1, int(round(st.tripped_until - now))))
+                    pool_reason = pool_reason or f"account '{st.account_id}' cooldown"
+                if acc_cd:
+                    for base in aliases:
+                        ek = self._channel_cooldowns.get(f"{base}:{st.account_id}") or (
+                            self._channel_cooldowns.get(f"{base}:{st.account_id}:{norm_m}") if norm_m else None
+                        )
+                        if ek and float(ek.get("until_ts", 0.0) or 0.0) > now:
+                            pool_rem = max(pool_rem, max(1, int(round(float(ek.get("until_ts", 0.0)) - now))))
+                            pool_reason = pool_reason or acc_r
+            if not any_ready and pool_rem > max_rem:
+                max_rem = pool_rem
+                matched_reason = matched_reason or pool_reason
+
+        if max_rem > 0:
+            return True, max_rem, matched_reason
+        return False, 0, None
+
+    def reset_circuit_breaker(self, key: Optional[str] = None) -> int:
+        """Manually resets one, prefix-matched, or all Circuit Breakers & matching cooldowns back to CLOSED."""
+        target = str(key or "").strip().lower()
+        target_aliases = set(self._channel_aliases(target)) if target else set()
+        if target:
+            target_aliases.add(target)
+        count = 0
+        with self._lock:
+            for hk, rec in list(self._channel_health.items()):
+                rec_ch = str(rec.get("channel") or "").strip().lower()
+                matched = (
+                    not target
+                    or hk == target
+                    or hk.startswith(f"{target}:")
+                    or rec_ch in target_aliases
+                    or any(hk == a or hk.startswith(f"{a}:") for a in target_aliases)
+                )
+                if matched:
+                    if rec.get("cb_state") != "CLOSED" or int(rec.get("consecutive_failures") or 0) > 0:
+                        count += 1
+                    rec["cb_state"] = "CLOSED"
+                    rec["consecutive_failures"] = 0
+                    rec["trip_count"] = 0
+                    rec["open_until"] = 0.0
+                    rec["half_open_probe_in_flight"] = False
+                    rec["last_error"] = None
+            for ck in list(self._channel_cooldowns.keys()):
+                if not target or any(ck == a or ck.startswith(f"{a}:") for a in target_aliases):
+                    self._channel_cooldowns.pop(ck, None)
+                    count += 1
+            for prov, pool in self._web_pools.items():
+                contour = self._provider_to_contour(prov)
+                if not target or contour in target_aliases or prov in target_aliases:
+                    for st in pool:
+                        if not st.is_healthy():
+                            count += 1
+                        st.reset()
+            self._save_persisted_state()
+        return count
+
+    def get_channel_health_snapshot(self, now_ts: Optional[float] = None) -> Dict[str, Dict[str, Any]]:
+        """Returns live health metrics (score 0-100, CB state synced with cooldowns, latencies, parse_rate)."""
+        now = float(now_ts if now_ts is not None else time.time())
+        snap: Dict[str, Dict[str, Any]] = {}
+        with self._lock:
+            dirty = False
+            for hk, rec in list(self._channel_health.items()):
+                rec_ch = str(rec.get("channel") or (hk.rsplit(":", 1)[0] if ":" in hk else hk)).strip().lower()
+                rec_model = rec.get("model")
+                if not self._is_valid_channel_model_pair(rec_ch, rec_model):
+                    self._channel_health.pop(hk, None)
+                    dirty = True
+                    continue
+                state = str(rec.get("cb_state") or "CLOSED").upper()
+                open_until = float(rec.get("open_until") or 0.0)
+                if state == "OPEN" and now >= open_until:
+                    rec["cb_state"] = "HALF_OPEN"
+                    rec["half_open_probe_in_flight"] = False
+                    state = "HALF_OPEN"
+                    dirty = True
+                lats = list(rec.get("latencies_ms") or [])
+                outcomes = list(rec.get("outcomes") or [])
+                parses = list(rec.get("parse_results") or [])
+                score = self._compute_health_score_locked(rec, now)
+                open_rem = max(0, int(round(open_until - now))) if state == "OPEN" else 0
+                last_err = rec.get("last_error")
+
+                cd_active, cd_rem, cd_reason = self._get_contour_cooldown_info_locked(
+                    rec_ch, model_id=rec_model, now_ts=now
+                )
+                if cd_active and cd_rem > 0:
+                    state = "OPEN"
+                    open_rem = max(open_rem, cd_rem)
+                    score = 0.0
+                    if not last_err:
+                        last_err = cd_reason
+
+                succ_pct = round(100.0 * sum(1 for x in outcomes if x) / len(outcomes), 1) if outcomes else (0.0 if cd_active else 100.0)
+                parse_pct = round(100.0 * sum(1 for x in parses if x) / len(parses), 1) if parses else None
+                avg_ms = round(sum(lats) / len(lats), 1) if lats else None
+                snap[hk] = {
+                    "key": hk,
+                    "channel": rec.get("channel"),
+                    "model": rec_model,
+                    "health_score": score,
+                    "cb_state": state,
+                    "open_remaining_s": open_rem,
+                    "cooldown_active": bool(cd_active and cd_rem > 0),
+                    "cooldown_remaining_s": cd_rem if cd_active else 0,
+                    "cooldown_reason": cd_reason if cd_active else None,
+                    "p50_ms": self._percentile(lats, 50.0),
+                    "p95_ms": self._percentile(lats, 95.0),
+                    "avg_ms": avg_ms,
+                    "success_rate": succ_pct,
+                    "parse_rate": parse_pct,
+                    "sample_count": len(outcomes),
+                    "consecutive_failures": int(rec.get("consecutive_failures") or 0),
+                    "last_error": last_err,
+                }
+
+            # Ensure active channel_cooldowns with no health entry yet also surface as OPEN in /api/health
+            for ck, entry in list(self._channel_cooldowns.items()):
+                until = float(entry.get("until_ts", 0.0) or 0.0)
+                if now >= until:
+                    continue
+                rem_s = max(1, int(round(until - now)))
+                reason = str(entry.get("reason") or "cooldown")
+                ck_low = str(ck or "").strip().lower()
+                parts = ck_low.split(":")
+                if len(parts) >= 2 and parts[0] in ("google", "local", "api", "external"):
+                    base_ch = f"{parts[0]}:{parts[1]}"
+                    tail_model = ":".join(parts[2:]) if len(parts) > 2 else None
+                else:
+                    base_ch = self._provider_to_contour(parts[0])
+                    tail_model = ":".join(parts[1:]) if len(parts) > 1 else None
+                if not self._is_valid_channel_model_pair(base_ch, tail_model):
+                    continue
+                aliases = self._channel_aliases(base_ch) or (base_ch,)
+                already_covered = any(
+                    hv.get("cb_state") == "OPEN"
+                    and (
+                        hk == ck_low
+                        or any(hk == a or hk.startswith(f"{a}:") for a in aliases)
+                    )
+                    for hk, hv in snap.items()
+                )
+                if not already_covered:
+                    syn_key = f"{base_ch}:{tail_model}" if tail_model else base_ch
+                    snap[syn_key] = {
+                        "key": syn_key,
+                        "channel": base_ch,
+                        "model": tail_model,
+                        "health_score": 0.0,
+                        "cb_state": "OPEN",
+                        "open_remaining_s": rem_s,
+                        "cooldown_active": True,
+                        "cooldown_remaining_s": rem_s,
+                        "cooldown_reason": reason,
+                        "p50_ms": None,
+                        "p95_ms": None,
+                        "avg_ms": None,
+                        "success_rate": 0.0,
+                        "parse_rate": None,
+                        "sample_count": 0,
+                        "consecutive_failures": 1,
+                        "last_error": reason,
+                    }
+
+            if dirty:
+                self._save_persisted_state()
+        return snap
+
     def reset_account(self, account_id: str):
         """Resets circuit breaker, error count, and cooldown for account_id."""
         with self._lock:
@@ -1039,6 +2265,8 @@ class QuotaMesh:
             self._web_pools.clear()
             self._web_index.clear()
             self._persisted_zero_quota.clear()
+            self._channel_cooldowns.clear()
+            self._channel_health.clear()
             self._bridge_usage = {
                 "status": "unknown",
                 "windows": [],

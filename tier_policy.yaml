@@ -1,0 +1,115 @@
+version: 1.4
+blocked_paid_models:
+  - gemini-4-carbon
+  - antigravity-preview-09-2026
+  - genie-4
+
+deprecated_models:
+  gemini-4-argon:
+    sunset_date: "2026-12-15"
+    redirect_target: "gemini-4-carbon"
+    replacement: "gemini-4-neon"
+    note: "Выводится из Google AI Studio 2026-12-15 с автоперенаправлением на платный gemini-4-carbon."
+
+tiers:
+  0:
+    name: dispatch_visual_qc
+    models:
+      - gemini-decision-1
+      - gemini-3.8-flash
+    channel: aistudio-web
+    fallback_channel: gemini
+    thinking_level: Low
+    structured_output: false
+    min_output_length: 65536
+    timeout_s: 30
+
+  1:
+    name: architecture_3d_complex
+    models:
+      - gemini-4-neon
+      - gemini-4-argon
+    channel: aistudio-web
+    fallback_channel: gemini
+    thinking_level: High
+    structured_output: false
+    min_output_length: 65536
+    fallback_tiers:
+      - 2
+    timeout_s: 180
+
+  2:
+    name: medium_code_ui_fixes
+    models:
+      - gemini-4-hydrogen
+      - gemma-4-31b-it
+      - gemini-3.1-pro-preview
+    channel: aistudio-web
+    fallback_channel: gemini
+    thinking_level: Medium
+    structured_output: false
+    min_output_length: 65536
+    fallback_tiers:
+      - 3
+    timeout_s: 120
+
+  3:
+    name: planner_json
+    models:
+      - gemini-3.8-flash
+      - gemma-4-26b-a4b-it
+    channel: aistudio-web
+    fallback_channel: gemini
+    thinking_level: Low
+    structured_output: true
+    min_output_length: 65536
+    fallback_tiers:
+      - 2
+    timeout_s: 90
+
+  4:
+    name: routine_offline
+    models:
+      - gemini-3.5-flash-lite
+      - gemini-3.1-flash-lite
+      - ollama/qwen2.5-coder:14b
+    channel: aistudio-web
+    fallback_channel: ollama
+    thinking_level: Low
+    structured_output: false
+    min_output_length: 65536
+    fallback_tiers:
+      - 3
+      - 2
+    timeout_s: 60
+
+  5:
+    name: asset_generation
+    models:
+      - gemini-nano-banana-2.1
+      - lyria-3.5
+      - lyria-3-clip-preview
+    image_models:
+      - gemini-nano-banana-2.1
+    audio_models:
+      - lyria-3.5
+      - lyria-3-clip-preview
+    channel: aistudio-web
+    fallback_channel: placeholder
+    thinking_level: Low
+    structured_output: false
+    min_output_length: 65536
+    explicit_only: true
+    timeout_s: 120
+
+  6:
+    name: deep_research
+    models:
+      - deep-research-preview-04-2026
+    channel: aistudio-web
+    fallback_channel: gemini
+    thinking_level: High
+    structured_output: false
+    min_output_length: 65536
+    explicit_only: true
+    timeout_s: 600

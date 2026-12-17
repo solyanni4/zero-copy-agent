@@ -3,9 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>zero-copy-agent · v1.2.0</title>
+  <title>zero-copy-agent · v1.4.0</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.2.0-ui2" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.4.0-ui1" />
 </head>
 <body>
   <div class="app-shell">
@@ -24,14 +24,14 @@
           </svg>
         </div>
         <span class="brand-name">zero-copy-agent</span>
-        <span class="version-badge" id="app-version-badge">v1.2.0</span>
+        <span class="version-badge" id="app-version-badge">v1.5.0</span>
       </div>
 
       <div class="header-center">
         <div class="segmented" role="radiogroup" aria-label="Режим маршрутизации">
-          <button type="button" data-mode="auto" onclick="setMode('auto')" class="mode-btn active">Авто</button>
-          <button type="button" data-mode="cascade" onclick="setMode('cascade')" class="mode-btn">Каскад</button>
-          <button type="button" data-mode="manual" onclick="setMode('manual')" class="mode-btn">Ручной</button>
+          <button type="button" data-mode="auto" onclick="setMode('auto')" class="mode-btn active" title="Гибрид: ZCA собирает основу, IDE делает финишную полировку">Авто (Гибрид)</button>
+          <button type="button" data-mode="full_zca" onclick="setMode('full_zca')" class="mode-btn" title="Только ZCA: весь цикл генерации, ревью и исправлений внутри ZCA">Только ZCA</button>
+          <button type="button" data-mode="manual" onclick="setMode('manual')" class="mode-btn" title="Ручной режим: собственный порядок моделей и переопределения ролей">Ручной</button>
         </div>
 
         <button type="button" id="btn-stop-req" onclick="stopExecution()" class="btn btn-stop" disabled title="Остановить текущую генерацию">
@@ -72,6 +72,15 @@
       </button>
     </div>
 
+    <!-- IDE Fallback Notice Banner -->
+    <div id="ide-fallback-banner" class="status-banner hidden" style="background:#fff1f2;border-bottom:1px solid #fecdd3;color:#9f1239;padding:8px 16px;">
+      <div class="status-banner-inner" style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:500;">
+        <span class="mini-badge rose">ZCA → IDE Fallback</span>
+        <span id="ide-fallback-banner-text">Конвейер ZCA исчерпал доступные каналы — генерация передана агенту IDE.</span>
+      </div>
+      <button type="button" onclick="clearIdeFallbackNotice()" class="btn btn-ghost btn-sm" style="color:#9f1239;border-color:#fda4af;">Понятно</button>
+    </div>
+
     <!-- ====================================================================
          MAIN WORKSPACE (SIDEBAR + CENTER + RIGHT PANEL)
          ==================================================================== -->
@@ -106,6 +115,10 @@
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
               <span>Логи</span>
               <span class="nav-badge" id="nav-logs-count">0</span>
+            </button>
+            <button type="button" class="nav-item" data-view="web-sessions" onclick="switchView('web-sessions')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              <span>Web Sessions</span>
             </button>
             <button type="button" class="nav-item" data-view="manual" onclick="switchView('manual')">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
@@ -414,19 +427,25 @@
               </div>
             </div>
 
-            <div class="web-auth-strip">
-              <div style="font-size:12px;">
-                <strong>Веб-подписки:</strong>
-                <span style="color:var(--text-secondary);margin-left:4px;">Вход через браузер без API-ключей</span>
+            <div class="web-auth-strip" style="flex-direction:column;align-items:stretch;gap:6px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div style="font-size:12px;">
+                  <strong>Веб-подписки:</strong>
+                  <span style="color:var(--text-secondary);margin-left:4px;">Вход через браузер без API-ключей</span>
+                </div>
+                <div class="web-auth-btns">
+                  <button type="button" id="btn-auth-aistudio" onclick="startWebAuth('aistudio-web')" class="btn btn-primary btn-sm">Войти в AI Studio</button>
+                  <button type="button" onclick="startWebAuth('gemini')" class="btn btn-ghost btn-sm">Войти в Gemini</button>
+                  <button type="button" onclick="startWebAuth('chatgpt')" class="btn btn-ghost btn-sm">Войти в ChatGPT</button>
+                  <button type="button" onclick="startWebAuth('claude')" class="btn btn-ghost btn-sm">Войти в Claude</button>
+                  <button type="button" onclick="startWebAuth('deepseek')" class="btn btn-ghost btn-sm">Войти в DeepSeek</button>
+                  <button type="button" onclick="startWebAuth('qwen')" class="btn btn-ghost btn-sm">Войти в Qwen</button>
+                  <button type="button" onclick="startWebAuth('grok')" class="btn btn-ghost btn-sm">Войти в Grok</button>
+                  <button type="button" onclick="promptAddWebAccount()" class="btn btn-ghost btn-sm">+ Аккаунт</button>
+                </div>
               </div>
-              <div class="web-auth-btns">
-                <button type="button" onclick="startWebAuth('gemini')" class="btn btn-ghost btn-sm">Войти в Gemini</button>
-                <button type="button" onclick="startWebAuth('chatgpt')" class="btn btn-ghost btn-sm">Войти в ChatGPT</button>
-                <button type="button" onclick="startWebAuth('claude')" class="btn btn-ghost btn-sm">Войти в Claude</button>
-                <button type="button" onclick="startWebAuth('deepseek')" class="btn btn-ghost btn-sm">Войти в DeepSeek</button>
-                <button type="button" onclick="startWebAuth('qwen')" class="btn btn-ghost btn-sm">Войти в Qwen</button>
-                <button type="button" onclick="startWebAuth('grok')" class="btn btn-ghost btn-sm">Войти в Grok</button>
-                <button type="button" onclick="promptAddWebAccount()" class="btn btn-ghost btn-sm">+ Аккаунт</button>
+              <div id="aistudio-access-note" style="font-size:11.5px;color:var(--text-secondary);line-height:1.45;">
+                Для корректной работы Google AI Studio требуется стабильный прямой сетевой доступ к доменам Google AI Studio из поддерживаемого региона, а также соблюдение условий использования сервиса (рекомендуется работать в одном проекте без частой смены IP/регионов и ротации аккаунтов во избежание ограничений доступа).
               </div>
             </div>
 
@@ -442,11 +461,52 @@
                   <input type="checkbox" id="toggle-browser-autolaunch" onchange="toggleBrowserAutolaunch(this.checked)" checked />
                   <span>Автоподъём фонового браузера</span>
                 </label>
+                <label class="inline-check" style="font-size:12px;" title="Включает или полностью отключает использование локальной LLM (Ollama) в роутере и каскаде">
+                  <input type="checkbox" id="toggle-local-llm-enabled" onchange="toggleLocalLlmEnabled(this.checked)" checked />
+                  <span>Локальная LLM (Ollama)</span>
+                </label>
+                <span id="local-llm-user-status" class="mini-badge slate">Ollama: проверка...</span>
                 <label class="inline-check" style="font-size:12px;" title="Автоматически запускать локальный сервер Ollama в фоне, если порт 11434 недоступен">
-                  <input type="checkbox" id="toggle-ollama-autolaunch" onchange="toggleOllamaAutolaunch(this.checked)" checked />
+                  <input type="checkbox" id="toggle-ollama-autolaunch" onchange="toggleOllamaAutolaunch(this.checked)" />
                   <span>Автозапуск Ollama</span>
                 </label>
                 <button type="button" id="btn-refresh-bridge-usage" onclick="refreshBridgeUsage()" class="btn btn-ghost btn-sm">Обновить лимиты</button>
+              </div>
+            </div>
+
+            <div id="hardware-advisor-panel" class="web-auth-strip" style="padding:10px 14px;flex-direction:column;align-items:stretch;gap:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px;">
+                  <strong>Автоподбор локальных LLM:</strong>
+                  <span id="hw-advisor-specs" class="field-hint" style="font-family:var(--font-mono);">определение GPU / VRAM...</span>
+                  <span id="hw-advisor-pair" class="mini-badge indigo">—</span>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                  <select id="hw-preset-select" class="field-input" style="width:auto;min-width:260px;height:30px;font-size:12px;padding:2px 8px;"></select>
+                  <button type="button" id="btn-install-ollama-service" onclick="installOllamaService()" class="btn btn-ghost btn-sm" title="Установить локальный сервис Ollama через winget">Установить Ollama</button>
+                  <button type="button" id="btn-hw-pull-pair" onclick="pullRecommendedPair()" class="btn btn-primary btn-sm">Установить выбранное</button>
+                  <button type="button" id="btn-hw-pull-cancel" onclick="cancelHardwarePull()" class="btn btn-stop btn-sm hidden">Отменить скачивание</button>
+                </div>
+              </div>
+              <div id="hw-pull-progress-wrap" class="hidden" style="display:flex;flex-direction:column;gap:4px;">
+                <div style="width:100%;height:8px;background:rgba(148,163,184,0.2);border-radius:999px;overflow:hidden;">
+                  <div id="hw-pull-progress-bar" style="width:0%;height:100%;background:var(--accent-indigo, #4f46e5);transition:width 0.25s ease;"></div>
+                </div>
+                <span id="hw-advisor-pull-status" class="field-hint" style="font-family:var(--font-mono);font-size:11.5px;"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:4px;border-top:1px solid var(--border);font-size:12px;">
+                <strong>Ручное подключение:</strong>
+                <button type="button" id="btn-scan-local-ollama" onclick="scanLocalOllamaModels()" class="btn btn-ghost btn-sm">Сканировать Ollama</button>
+                <input type="text" id="manual-local-model-tag" list="installed-ollama-datalist" class="field-input" style="width:240px;height:30px;font-size:12px;padding:2px 8px;" placeholder="qwen2.5-coder:7b-instruct-q4_K_M" />
+                <datalist id="installed-ollama-datalist"></datalist>
+                <select id="manual-local-model-role" class="field-input" style="width:auto;height:30px;font-size:12px;padding:2px 8px;">
+                  <option value="executor">Исполнитель / Кодер</option>
+                  <option value="auditor">Аудитор / Ревьюер</option>
+                  <option value="architect">Архитектор</option>
+                  <option value="tier4">Резерв Tier 4</option>
+                </select>
+                <button type="button" id="btn-pull-local-manual" onclick="pullManualLocalModel()" class="btn btn-primary btn-sm">Скачать модель (pull)</button>
+                <button type="button" id="btn-connect-local-manual" onclick="connectManualLocalModel()" class="btn btn-ghost btn-sm">Подключить локальную модель вручную</button>
               </div>
             </div>
 
@@ -597,6 +657,33 @@
                   <span class="slider"></span>
                 </label>
               </div>
+              <div class="surface-card card-pad" style="display:flex;flex-direction:column;gap:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;">
+                  <div style="display:flex;flex-direction:column;gap:4px;">
+                    <div style="display:flex;align-items:center;gap:8px;">
+                      <span class="node-title">Подключение к Antigravity и автопоиск IDE</span>
+                      <span id="antigravity-status-badge" class="mini-badge emerald">ВКЛ</span>
+                    </div>
+                    <span style="font-size:12px;color:var(--text-secondary);">Управляет подключением к Antigravity и политикой автообнаружения установленных/активных IDE.</span>
+                  </div>
+                  <label class="switch" title="Включить или отключить подключение к Antigravity">
+                    <input type="checkbox" id="toggle-antigravity-enabled" onchange="toggleAntigravityEnabled(this.checked)" checked />
+                    <span class="slider"></span>
+                  </label>
+                </div>
+                <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">
+                    <span>Политика автоподключения IDE:</span>
+                    <select id="ide-auto-connect-policy" onchange="saveIdeAutoConnectPolicy(this.value)" class="field-input" style="width:auto;height:30px;font-size:12px;padding:2px 8px;">
+                      <option value="allowed_only" selected>Только разрешённые среды</option>
+                      <option value="manual">Ручное управление</option>
+                      <option value="auto_discover">Автопоиск активных IDE</option>
+                    </select>
+                  </label>
+                  <button type="button" id="btn-ide-discovery-refresh" onclick="refreshIdeDiscovery()" class="btn btn-ghost btn-sm">Проверить активные IDE</button>
+                  <span id="ide-discovery-summary" class="field-hint" style="font-size:12px;">Сканирование сред...</span>
+                </div>
+              </div>
               <div class="grid-2">
                 <div class="surface-card card-pad">
                   <div class="node-head">
@@ -697,13 +784,14 @@
               </div>
 
               <div style="display:flex;justify-content:flex-end;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
-                <label class="inline-check" style="font-size:12px;margin-right:auto;">
+                <label class="inline-check" style="font-size:12px;">
                   <input type="checkbox" id="logs-autoscroll-toggle" checked />
                   <span>Автопрокрутка</span>
                 </label>
+                <span class="field-hint" id="logs-storage-hint" style="font-size:11px;margin-right:auto;font-family:var(--font-mono);"></span>
                 <button type="button" onclick="copyRealtimeLogs()" class="btn btn-ghost btn-sm">Копировать всё</button>
                 <button type="button" onclick="exportRealtimeLogs()" class="btn btn-ghost btn-sm">Скачать .log</button>
-                <button type="button" onclick="clearRealtimeLogs()" class="btn btn-ghost btn-sm">Очистить</button>
+                <button type="button" id="btn-clear-realtime-logs" onclick="clearRealtimeLogs()" class="btn btn-ghost btn-sm" title="Очистить буфер и сохранённый файл логов на диске">Очистить</button>
               </div>
 
               <div class="surface-card" style="padding:0;overflow:hidden;">
@@ -721,7 +809,7 @@
                     <strong style="font-size:13px;">Сквозной журнал ActivityTracker</strong>
                     <span class="field-hint" style="margin-left:8px;">Нажмите на строку с ERROR, чтобы раскрыть полный текст ошибки</span>
                   </div>
-                  <button type="button" onclick="clearActivityFeed()" class="btn btn-ghost btn-sm">Очистить журнал</button>
+                  <button type="button" id="btn-clear-activity-feed" onclick="clearActivityFeed()" class="btn btn-ghost btn-sm">Очистить журнал</button>
                 </div>
                 <div class="table-wrap">
                   <table class="data-table">
@@ -736,6 +824,76 @@
                       </tr>
                     </thead>
                     <tbody id="full-logs-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ================================================================
+             TAB 6B: WEB SESSIONS INSPECTOR (CHROME BRIDGE)
+             ================================================================ -->
+        <section id="view-web-sessions" class="tab-view">
+          <div class="page-scroll">
+            <div class="page-header">
+              <div>
+                <h1 class="page-title">Web Sessions (Inspector: Google &amp; Local Contours)</h1>
+                <p class="page-desc">Кольцевой буфер последних 50 вызовов по контурам (<code>google:gemini-web</code>, <code>google:aistudio</code>, <code>google:api</code>, <code>google:antigravity</code>, <code>local:ollama</code>) с ролями моделей и кулдаунами</p>
+              </div>
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;" title="По умолчанию отключено. При включении сохраняет полные тексты промптов и ответов моделей в инспекторе и JSONL.">
+                  <input type="checkbox" id="ws-full-log-toggle" onchange="toggleWebSessionsFullLog(this.checked)">
+                  <span>Записывать полные промпты и ответы сессий</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+                  <input type="checkbox" id="ws-jsonl-toggle" onchange="toggleWebSessionsJsonl(this.checked)">
+                  <span>Писать JSONL в Data Dir</span>
+                </label>
+                <select id="ws-filter-contour" class="input" style="width:165px;height:30px;font-size:12px;" onchange="fetchWebSessions()">
+                  <option value="">Все контуры</option>
+                  <option value="google:gemini-web">google:gemini-web</option>
+                  <option value="google:aistudio">google:aistudio</option>
+                  <option value="google:api">google:api</option>
+                  <option value="google:antigravity">google:antigravity</option>
+                  <option value="local:ollama">local:ollama</option>
+                </select>
+                <select id="ws-filter-role" class="input" style="width:130px;height:30px;font-size:12px;" onchange="fetchWebSessions()">
+                  <option value="">Все роли</option>
+                  <option value="architect">architect</option>
+                  <option value="coder">coder</option>
+                  <option value="fixer">fixer</option>
+                  <option value="auditor">auditor</option>
+                </select>
+                <input type="text" id="ws-filter-account" class="input" style="width:160px;height:30px;font-size:12px;" placeholder="Фильтр модели/текста..." oninput="fetchWebSessions()">
+                <button type="button" onclick="fetchWebSessions()" class="btn btn-ghost btn-sm">Обновить</button>
+              </div>
+            </div>
+            <div id="ws-cooldowns-bar" class="card" style="margin-bottom:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+              <span style="font-size:12px;color:var(--text-muted);">Кулдауны каналов: проверка...</span>
+            </div>
+            <div id="ws-health-bar" class="card" style="margin-bottom:12px;padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;">
+              <span style="font-size:12px;color:var(--text-muted);">Здоровье каналов и Circuit Breaker: ожидание вызовов...</span>
+            </div>
+            <div id="ws-routing-bar" class="card" style="margin-bottom:12px;padding:8px 14px;display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <span style="font-size:12px;color:var(--text-muted);">Pre-Tier 0 маршрутизация: пока нет решений</span>
+            </div>
+            <div class="card">
+              <div class="card-body">
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>Время</th>
+                        <th>Канал / Модель</th>
+                        <th>Тир / Стадия</th>
+                        <th>Размер</th>
+                        <th>Длительность</th>
+                        <th>Статус</th>
+                        <th></th>
+                      </tr>
+                    </thead>
+                    <tbody id="web-sessions-tbody"></tbody>
                   </table>
                 </div>
               </div>
@@ -806,6 +964,106 @@
                 </div>
               </div>
               <div id="update-status-line" class="update-status-line hidden"></div>
+            </div>
+
+            <div class="surface-card card-pad" style="display:flex;flex-direction:column;gap:12px;">
+              <h2 class="node-title">Настройки сервера, локальной LLM и логирования</h2>
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <label for="setting-server-port" style="font-size:13px;font-weight:500;">Порт сервера (1–65535):</label>
+                <input type="number" id="setting-server-port" class="field-input" min="1" max="65535" value="8000" style="width:110px;height:32px;font-family:var(--font-mono);" />
+                <button type="button" id="btn-save-server-port" onclick="saveServerPort(false)" class="btn btn-ghost btn-sm">Сохранить порт</button>
+                <button type="button" id="btn-save-restart-port" onclick="saveServerPort(true)" class="btn btn-primary btn-sm">Сохранить и перезапустить</button>
+              </div>
+              <div id="setting-port-notice" class="field-hint hidden" style="font-size:12px;"></div>
+              <div id="setting-endpoints-summary" class="field-hint" style="font-family:var(--font-mono);font-size:11.5px;">
+                API: http://127.0.0.1:8000/v1 · MCP: http://127.0.0.1:8000/mcp · SSE: http://127.0.0.1:8000/sse · Docs: http://127.0.0.1:8000/docs
+              </div>
+              <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding-top:8px;border-top:1px solid var(--border);">
+                <label class="inline-check" style="font-size:13px;">
+                  <input type="checkbox" id="setting-local-llm-enabled" onchange="toggleLocalLlmEnabled(this.checked)" checked />
+                  <span>Использовать локальную LLM (Ollama)</span>
+                </label>
+                <label class="inline-check" style="font-size:13px;">
+                  <input type="checkbox" id="setting-antigravity-enabled" onchange="toggleAntigravityEnabled(this.checked)" checked />
+                  <span>Подключение к Antigravity</span>
+                </label>
+                <label class="inline-check" style="font-size:13px;">
+                  <input type="checkbox" id="setting-logging-enabled" onchange="saveLoggingSettings()" checked />
+                  <span>Включить логирование сервера</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">
+                  <span>Уровень логов:</span>
+                  <select id="setting-logging-level" onchange="saveLoggingSettings()" class="field-input" style="width:auto;height:30px;font-size:12px;padding:2px 8px;">
+                    <option value="DEBUG">DEBUG</option>
+                    <option value="INFO" selected>INFO</option>
+                    <option value="WARN">WARN</option>
+                    <option value="ERROR">ERROR</option>
+                  </select>
+                </label>
+              </div>
+            </div>
+
+            <div class="surface-card card-pad" style="display:flex;flex-direction:column;gap:12px;">
+              <h2 class="node-title">Режим оркестрации и ручной конструктор цепочек</h2>
+              <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">
+                <label style="display:flex;align-items:center;gap:6px;font-size:13px;">
+                  <span>Режим работы:</span>
+                  <select id="setting-orch-mode" onchange="onOrchModeSelectChange(this.value)" class="field-input" style="width:auto;height:32px;font-size:12.5px;padding:2px 8px;">
+                    <option value="auto">Авто (Гибрид: ZCA основа → IDE полировка)</option>
+                    <option value="full_zca">Только ZCA (полный цикл внутри ZCA)</option>
+                    <option value="manual">Ручной (свой порядок моделей и ролей)</option>
+                  </select>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">
+                  <span>Лимит возвратов IDE → ZCA:</span>
+                  <input type="number" id="setting-max-ide-reworks" min="1" max="10" value="2" class="field-input" style="width:68px;height:30px;font-family:var(--font-mono);" />
+                </label>
+              </div>
+              <div id="orch-mode-desc" class="field-hint" style="font-size:12px;">
+                В режиме Авто ZCA собирает каркас и модули, а тонкую доводку передаёт в IDE через polish_hints.
+              </div>
+              <div id="manual-chain-editor" style="display:flex;flex-direction:column;gap:8px;padding-top:8px;border-top:1px solid var(--border);">
+                <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+                  <strong style="font-size:12.5px;">Порядок моделей в ручной цепочке:</strong>
+                  <button type="button" onclick="addManualChainStep()" class="btn btn-ghost btn-sm">+ Добавить шаг</button>
+                </div>
+                <div id="manual-chain-steps" style="display:flex;flex-direction:column;gap:6px;"></div>
+                <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:8px;padding-top:6px;">
+                  <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;">
+                    <span>Роль architect:</span>
+                    <input type="text" id="manual-role-architect" class="field-input" style="height:28px;font-size:12px;" placeholder="по цепочке (или gemini-4-neon)" />
+                  </label>
+                  <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;">
+                    <span>Роль coder:</span>
+                    <input type="text" id="manual-role-coder" class="field-input" style="height:28px;font-size:12px;" placeholder="по цепочке (или ollama/qwen2.5-coder:14b)" />
+                  </label>
+                  <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;">
+                    <span>Роль fixer:</span>
+                    <input type="text" id="manual-role-fixer" class="field-input" style="height:28px;font-size:12px;" placeholder="по цепочке" />
+                  </label>
+                  <label style="font-size:12px;display:flex;flex-direction:column;gap:3px;">
+                    <span>Роль auditor:</span>
+                    <input type="text" id="manual-role-auditor" class="field-input" style="height:28px;font-size:12px;" placeholder="по цепочке" />
+                  </label>
+                </div>
+                <div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding-top:4px;">
+                  <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">
+                    <span>При сбое шага:</span>
+                    <select id="manual-on-step-failure" class="field-input" style="width:auto;height:30px;font-size:12px;padding:2px 8px;">
+                      <option value="next">Перейти к следующей в цепочке</option>
+                      <option value="stop">Остановить выполнение</option>
+                    </select>
+                  </label>
+                  <button type="button" id="btn-save-orch-mode" onclick="saveOrchestrationMode()" class="btn btn-primary btn-sm">Сохранить режим и цепочку</button>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding-top:6px;border-top:1px solid var(--border);">
+                  <select id="manual-preset-select" class="field-input" style="width:auto;min-width:170px;height:30px;font-size:12px;padding:2px 8px;"></select>
+                  <button type="button" onclick="applyManualPreset()" class="btn btn-ghost btn-sm">Применить пресет</button>
+                  <button type="button" onclick="deleteManualPreset()" class="btn btn-ghost btn-sm">Удалить</button>
+                  <input type="text" id="manual-preset-name" class="field-input" style="width:170px;height:30px;font-size:12px;padding:2px 8px;" placeholder="Имя нового пресета" />
+                  <button type="button" onclick="saveManualPreset()" class="btn btn-ghost btn-sm">Сохранить пресет</button>
+                </div>
+              </div>
             </div>
 
             <div class="surface-card card-pad">
@@ -1130,8 +1388,8 @@
       </div>
       <div class="modal-body">
         <div style="display:flex;justify-content:space-between;font-size:12px;">
-          <span>Текущая: <strong id="update-modal-curr-ver">v1.2.0</strong></span>
-          <span style="color:var(--accent-emerald-dark);">Новая: <strong id="update-modal-new-ver">v1.2.0</strong></span>
+          <span>Текущая: <strong id="update-modal-curr-ver">v1.4.0</strong></span>
+          <span style="color:var(--accent-emerald-dark);">Новая: <strong id="update-modal-new-ver">v1.4.0</strong></span>
         </div>
         <p id="update-modal-descr" style="font-size:12px;color:var(--text-secondary);"></p>
         <div id="update-modal-notes-box" class="code-block" style="max-height:140px;white-space:pre-wrap;"></div>
@@ -1177,6 +1435,6 @@
   </div>
 
   <div class="toast-container" id="toast-container"></div>
-  <script src="/static/app.js?v=1.2.0-ui2"></script>
+  <script src="/static/app.js?v=1.4.0-ui1"></script>
 </body>
 </html>

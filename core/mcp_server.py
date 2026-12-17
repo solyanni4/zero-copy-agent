@@ -27,9 +27,61 @@ active_sessions: Dict[str, asyncio.Queue] = {}
 
 # Asynchronous cascade jobs: job_id -> state dict
 _cascade_jobs: Dict[str, Dict[str, Any]] = {}
+_cascade_tasks: Dict[str, asyncio.Task] = {}
 
 # Asynchronous autonomous pipeline jobs: job_id -> state dict
 _pipeline_jobs: Dict[str, Dict[str, Any]] = {}
+_pipeline_tasks: Dict[str, asyncio.Task] = {}
+
+
+def get_active_jobs_count() -> int:
+    """Returns count of currently running background cascade and pipeline jobs."""
+    cnt = 0
+    for j in list(_pipeline_jobs.values()):
+        if j.get("status") in ("running", "waiting_for_user"):
+            cnt += 1
+    for j in list(_cascade_jobs.values()):
+        if j.get("status") in ("running", "queued"):
+            cnt += 1
+    return cnt
+
+
+def cancel_all_active_jobs(reason: str = "Остановлено пользователем через UI") -> Dict[str, int]:
+    """Cancels all running background pipeline and cascade asyncio tasks and updates their status."""
+    cancelled_pipelines = 0
+    cancelled_cascades = 0
+
+    for job_id, task in list(_pipeline_tasks.items()):
+        if not task.done():
+            task.cancel()
+            cancelled_pipelines += 1
+        job = _pipeline_jobs.get(job_id)
+        if job and job.get("status") in ("running", "waiting_for_user"):
+            job["status"] = "stopped"
+            job["step"] = "stopped"
+            job["error"] = reason
+            job.setdefault("logs", []).append(f"[stopped] {reason}")
+            job["updated_at"] = time.time()
+            evt = job.get("_reply_event")
+            if evt is not None:
+                job["_user_answer"] = ""
+                evt.set()
+
+    for job_id, task in list(_cascade_tasks.items()):
+        if not task.done():
+            task.cancel()
+            cancelled_cascades += 1
+        job = _cascade_jobs.get(job_id)
+        if job and job.get("status") in ("running", "queued"):
+            job["status"] = "stopped"
+            job["stage"] = "stopped"
+            job["error"] = reason
+            job["updated_at"] = time.time()
+
+    return {
+        "cancelled_pipelines": cancelled_pipelines,
+        "cancelled_cascades": cancelled_cascades,
+    }
 
 # Reference to the orchestrator instance (injected from main.py)
 _orchestrator = None
@@ -41,14 +93,32 @@ def init_mcp(orchestrator_instance):
 
 TOOLS_MANIFEST = [
     {
-        "name": "cascade_architect",
-        "description": "Запускает замкнутый двухэтапный каскад 'Архитектор': Шаг 1 (проектирование системного плана через облачную модель/API-ключ) -> Шаг 2 (генерация чистого кода через локальную GPU Ollama или быструю модель).",
+        "name": "start_autonomous_pipeline",
+        "description": "ОСНОВНОЙ инструмент: запускает автономный иерархический конвейер разработки (сжатие ТЗ, динамические роли, лестница эскалации tier_0..tier_3, Hard Gate, CDP-проверка, WebSearch и приёмка Архитектора) в фоне и сразу возвращает job_id. Если get_pipeline_status вернёт status='fallback_to_ide' или compute_owner='ide_fallback', обязательно предупреди пользователя в чате с указанием fallback_reason перед тем, как выполнять задачу силами IDE.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "task": {
                     "type": "string",
-                    "description": "Описание архитектурной задачи, сервиса, функции или рефакторинга."
+                    "description": "Описание задачи разработки."
+                },
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Рабочая директория проекта для записи файлов."
+                }
+            },
+            "required": ["task", "workspace_dir"]
+        }
+    },
+    {
+        "name": "cascade_architect",
+        "description": "LEGACY: используй ТОЛЬКО для точечных правок в 1 файл. Для любых многофайловых, веб- и 3D-проектов ВСЕГДА используй start_autonomous_pipeline. Запускает двухэтапный каскад 'Архитектор' -> локальная GPU/быстрая модель.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "task": {
+                    "type": "string",
+                    "description": "Описание точечной задачи в 1 файл."
                 }
             },
             "required": ["task"]
@@ -83,26 +153,8 @@ TOOLS_MANIFEST = [
         }
     },
     {
-        "name": "start_autonomous_pipeline",
-        "description": "Запускает автономный иерархический конвейер разработки (сжатие ТЗ, динамические роли, лестница эскалации tier_0..tier_3, Hard Gate, CDP-проверка, WebSearch и приёмка Архитектора) в фоне и сразу возвращает job_id.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {
-                "task": {
-                    "type": "string",
-                    "description": "Описание задачи разработки."
-                },
-                "workspace_dir": {
-                    "type": "string",
-                    "description": "Рабочая директория проекта для записи файлов."
-                }
-            },
-            "required": ["task", "workspace_dir"]
-        }
-    },
-    {
         "name": "get_pipeline_status",
-        "description": "Возвращает статус (running | approved | failed), текущий шаг/тир, последние события лога и финальный результат автономного конвейера по job_id.",
+        "description": "Возвращает статус (running | waiting_for_user | approved | failed | fallback_to_ide), текущий шаг/тир, compute_owner ('zca' | 'ide_fallback'), fallback_reason, вопросы пользователю, последние события лога и финальный результат автономного конвейера по job_id. При status=='fallback_to_ide' или compute_owner=='ide_fallback' обязательно уведомить пользователя в чате с причиной fallback_reason перед самостоятельной генерацией кода.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -112,6 +164,24 @@ TOOLS_MANIFEST = [
                 }
             },
             "required": ["job_id"]
+        }
+    },
+    {
+        "name": "reply_to_pipeline",
+        "description": "Передаёт ответ пользователя в приостановленный (waiting_for_user) автономный конвейер и возобновляет его работу.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Идентификатор задачи."
+                },
+                "answer": {
+                    "type": "string",
+                    "description": "Ответ пользователя (или 'делай на свой вкус' для продолжения со стандартными допущениями)."
+                }
+            },
+            "required": ["job_id", "answer"]
         }
     },
     {
@@ -212,6 +282,36 @@ TOOLS_MANIFEST = [
                     "description": "Профиль маршрутизации: fast | local | smart.",
                     "enum": ["fast", "local", "smart"],
                     "default": "fast"
+                },
+                "allowed_providers": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Ограничение разрешённых провайдеров (сужается относительно родителя и активного профиля)."
+                },
+                "max_depth": {
+                    "type": "integer",
+                    "description": "Максимальная глубина вложенного делегирования.",
+                    "default": 3
+                },
+                "depth": {
+                    "type": "integer",
+                    "description": "Текущая глубина вызова.",
+                    "default": 0
+                },
+                "pre_decomposed": {
+                    "type": "boolean",
+                    "description": "Флаг, что задача уже декомпозирована родителем.",
+                    "default": False
+                },
+                "idempotency_key": {
+                    "type": "string",
+                    "description": "Ключ идемпотентности для защиты от дублей."
+                },
+                "task_class": {
+                    "type": "string",
+                    "description": "Класс задачи: creative_complex | architecture | routine | auto.",
+                    "enum": ["creative_complex", "architecture", "routine", "auto"],
+                    "default": "auto"
                 }
             },
             "required": ["prompt"]
@@ -259,6 +359,46 @@ TOOLS_MANIFEST = [
                 }
             },
             "required": ["target_code"]
+        }
+    },
+    {
+        "name": "zca_rework_from_ide",
+        "description": "Точечный возврат файла из IDE обратно в ZCA по конкретным замечаниям/ошибкам с лимитом итераций (по умолчанию max_reworks=2).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Рабочая директория проекта."
+                },
+                "target_file": {
+                    "type": "string",
+                    "description": "Относительный путь целевого файла (например, 'src/main.js')."
+                },
+                "issues": {
+                    "type": ["string", "array"],
+                    "description": "Компактный список замечаний, ошибок или логов от IDE."
+                },
+                "task_id": {
+                    "type": "string",
+                    "description": "Идентификатор задачи для подсчёта лимита возвратов."
+                },
+                "current_code": {
+                    "type": "string",
+                    "description": "Опционально: текущий код файла (если не передан, читается с диска)."
+                },
+                "mode": {
+                    "type": "string",
+                    "description": "Режим оркестрации: auto | full_zca | manual.",
+                    "enum": ["auto", "full_zca", "manual"]
+                },
+                "max_reworks": {
+                    "type": "integer",
+                    "description": "Максимум возвратов из IDE для этой задачи (по умолчанию 2).",
+                    "default": 2
+                }
+            },
+            "required": ["workspace_dir", "target_file", "issues"]
         }
     }
 ]
@@ -320,7 +460,8 @@ async def _resolve_offload_model_async(orchestrator_obj: Any, profile: str) -> s
     prof = (profile or "fast").strip().lower()
     if prof == "local":
         from core.config import config as _cfg
-        if getattr(getattr(_cfg, "policies", None), "auto_launch_ollama", True):
+        _exec_p = str(getattr(getattr(getattr(_cfg, "execution", None), "profile", None), "value", getattr(getattr(_cfg, "execution", None), "profile", "web_only"))).lower()
+        if _exec_p != "web_only" and getattr(getattr(_cfg, "policies", None), "auto_launch_ollama", False):
             try:
                 from core.ollama_launcher import ollama_launcher
                 ollama_drv = getattr(orchestrator_obj, "ollama", None)
@@ -386,6 +527,86 @@ def _resolve_offload_model(orchestrator_obj: Any, profile: str) -> str:
         return "gemini-4-neon"
     active_m = str(getattr(orchestrator_obj, "active_model", "") or "").strip()
     return active_m or "gemini-4-neon"
+
+
+_DELEGATE_IDEMPOTENCY_CACHE: Dict[str, str] = {}
+
+
+async def execute_zca_delegate(
+    orchestrator: Any,
+    arguments: Dict[str, Any],
+    mcp_req_id: str,
+) -> str:
+    """Executes zca_delegate in-process with provider narrowing, depth guard, idempotency, and execution-start timeout."""
+    prompt = arguments.get("prompt", "")
+    if not prompt:
+        return "Ошибка: параметр 'prompt' обязателен."
+    depth = int(arguments.get("depth") or 0)
+    max_depth = int(arguments.get("max_depth") or 3)
+    if depth > max_depth:
+        return json.dumps({
+            "status": "MAX_DEPTH_EXCEEDED",
+            "error": f"Глубина делегирования {depth} превышает max_depth={max_depth}.",
+        }, ensure_ascii=False)
+
+    idem_key = str(arguments.get("idempotency_key") or "").strip()
+    if idem_key and idem_key in _DELEGATE_IDEMPOTENCY_CACHE:
+        return _DELEGATE_IDEMPOTENCY_CACHE[idem_key]
+
+    context = arguments.get("context", "") or ""
+    profile = (arguments.get("profile") or "fast").strip().lower()
+    pre_decomposed = bool(arguments.get("pre_decomposed", False))
+    full_prompt = f"{prompt}\n\nКонтекст:\n{context}" if context.strip() else prompt
+    if pre_decomposed:
+        full_prompt = f"[PRE_DECOMPOSED]\n{full_prompt}"
+
+    from core.config import ExecutionProfile, config as app_cfg
+    eff_policy = getattr(orchestrator, "execution_policy", None) or getattr(app_cfg, "execution", None)
+    prof_val = getattr(getattr(eff_policy, "profile", None), "value", str(getattr(eff_policy, "profile", "web_local"))).lower()
+    if prof_val == ExecutionProfile.LOCAL_ONLY.value:
+        active_profile_allowed = {"ollama", "mock"}
+    elif prof_val == ExecutionProfile.WEB_ONLY.value:
+        active_profile_allowed = {"chrome_bridge", "gemini", "mock"}
+    elif prof_val in (ExecutionProfile.WEB_LOCAL.value, ExecutionProfile.HYBRID.value):
+        active_profile_allowed = {"chrome_bridge", "gemini", "ollama", "mock"}
+    elif prof_val == ExecutionProfile.API_MIXED.value:
+        active_profile_allowed = {"chrome_bridge", "gemini", "google_api", "ollama", "mock", "external_api"}
+    else:
+        active_profile_allowed = {"chrome_bridge", "gemini", "google_api", "ollama", "mock", "external_api", "anthropic_paid"}
+
+    parent_raw = arguments.get("parent_allowed_providers")
+    parent_allowed = {str(p).strip().lower() for p in parent_raw} if isinstance(parent_raw, list) and parent_raw else active_profile_allowed
+    child_req_raw = arguments.get("allowed_providers")
+    child_requested = {str(p).strip().lower() for p in child_req_raw} if isinstance(child_req_raw, list) and child_req_raw else parent_allowed
+
+    effective_allowed = child_requested.intersection(parent_allowed).intersection(active_profile_allowed)
+    if isinstance(child_req_raw, list) and child_req_raw and not effective_allowed:
+        return json.dumps({
+            "status": "PROVIDER_NOT_ALLOWED",
+            "error": f"Запрошенные провайдеры {sorted(child_requested)} не входят в пересечение с родителем и профилем '{prof_val}'.",
+            "allowed_providers": sorted(parent_allowed.intersection(active_profile_allowed)),
+        }, ensure_ascii=False)
+
+    timeout_s = float(arguments.get("timeout_seconds") or 360.0)
+    task_class = (arguments.get("task_class") or "auto").strip().lower()
+    if hasattr(orchestrator, "route"):
+        res_obj = await orchestrator.route(
+            full_prompt,
+            profile=profile,
+            allowed_providers=effective_allowed,
+            req_id=mcp_req_id,
+            timeout_s=timeout_s,
+            task_class=task_class,
+        )
+        if res_obj.get("status") == "PROVIDER_NOT_ALLOWED":
+            return json.dumps(res_obj, ensure_ascii=False)
+        out_text = str(res_obj.get("text") or "")
+    else:
+        out_text = await _run_offload_query("zca_delegate", full_prompt, profile, mcp_req_id)
+
+    if idem_key:
+        _DELEGATE_IDEMPOTENCY_CACHE[idem_key] = out_text
+    return out_text
 
 
 async def _run_offload_query(
@@ -522,6 +743,12 @@ async def _run_cascade_job(job_id: str, task: str) -> None:
                 action="mcp.start_cascade", requested_model="cascade:architect",
                 actual_model="cascade:architect", provider="mcp", channel="MCP",
             )
+    except asyncio.CancelledError:
+        job["status"] = "stopped"
+        job["stage"] = "stopped"
+        job["error"] = "Остановлено пользователем"
+        job["updated_at"] = time.time()
+        logger.warning(f"[MCP] Async cascade job '{job_id}' cancelled by user")
     except asyncio.TimeoutError:
         job["status"] = "error"
         job["stage"] = "timeout"
@@ -534,10 +761,12 @@ async def _run_cascade_job(job_id: str, task: str) -> None:
         job["error"] = str(exc)
         job["updated_at"] = time.time()
         logger.error(f"[MCP] Async cascade job '{job_id}' failed: {exc}")
+    finally:
+        _cascade_tasks.pop(job_id, None)
 
 
 async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: str) -> None:
-    """Executes AutonomousPipeline in the background and tracks step/tier/logs."""
+    """Executes AutonomousPipeline in the background and supports waiting_for_user Q&A."""
     from core.pipeline import AutonomousPipeline
 
     job = _pipeline_jobs.get(job_id)
@@ -545,9 +774,12 @@ async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: st
         return
 
     def _on_status(evt: Dict[str, Any]) -> None:
-        job["step"] = evt.get("step", job.get("step"))
+        step = evt.get("step", job.get("step"))
+        job["step"] = step
         job["tier"] = evt.get("tier", job.get("tier", 0))
         job["module"] = evt.get("module", "")
+        if step == "waiting_for_user":
+            job["status"] = "waiting_for_user"
         msg = evt.get("message") or ""
         if msg:
             logs = job.setdefault("logs", [])
@@ -556,18 +788,95 @@ async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: st
                 del logs[:-30]
         job["updated_at"] = time.time()
 
+    async def _ask_user(questions: list[str]) -> str:
+        reply_evt = asyncio.Event()
+        job["status"] = "waiting_for_user"
+        job["questions"] = questions
+        job["_reply_event"] = reply_evt
+        job["updated_at"] = time.time()
+        await reply_evt.wait()
+        job["status"] = "running"
+        job["questions"] = []
+        return str(job.get("_user_answer") or "делай на свой вкус")
+
     try:
-        pipe = AutonomousPipeline(_orchestrator, status_cb=_on_status)
+        pipe = AutonomousPipeline(_orchestrator, status_cb=_on_status, ask_user_cb=_ask_user)
         res = await pipe.run(task=task, workspace_dir=workspace_dir, req_id=job_id)
         job["status"] = res.get("status", "approved")
         job["result"] = res
+        job["routing_decisions"] = res.get("routing_decisions", [])
+        job["downgraded"] = bool(res.get("downgraded", False))
+        job["compute_owner"] = res.get("compute_owner", "zca")
+        job["fallback_reason"] = res.get("fallback_reason")
+        job["needs_polish"] = bool(res.get("needs_polish", False))
+        job["polish_hints"] = list(res.get("polish_hints") or [])
+        job["orchestration_mode"] = res.get("orchestration_mode")
+        if res.get("status") == "fallback_to_ide" and res.get("fallback_reason"):
+            job["ide_notice"] = (
+                f"Конвейер ZCA исчерпал доступные каналы (причина: {res['fallback_reason']}), "
+                f"дальнейшая генерация выполняется силами IDE."
+            )
         job["updated_at"] = time.time()
+    except asyncio.CancelledError:
+        job["status"] = "stopped"
+        job["step"] = "stopped"
+        job["error"] = "Остановлено пользователем"
+        job.setdefault("logs", []).append("[stopped] Остановлено пользователем")
+        job["updated_at"] = time.time()
+        logger.warning(f"[MCP] Autonomous pipeline job '{job_id}' cancelled by user")
     except Exception as exc:
-        job["status"] = "failed"
-        job["error"] = str(exc)
-        job["logs"].append(f"[failed] {exc}")
+        err_str = str(exc)
+        low_err = err_str.lower()
+        is_channel_exhausted = any(
+            k in low_err
+            for k in (
+                "cooldown",
+                "кулдаун",
+                "timeout",
+                "таймаут",
+                "rate limit",
+                "quota",
+                "unavailable",
+                "permission denied",
+                "исчерпаны",
+                "каскада",
+                "watchdog",
+            )
+        )
+        from core.config import is_ide_enabled
+        antigravity_allowed = is_ide_enabled("antigravity")
+        route_to_ide = bool(is_channel_exhausted and antigravity_allowed)
+        job["status"] = "fallback_to_ide" if route_to_ide else "failed"
+        job["error"] = err_str
+        job["compute_owner"] = "ide_fallback" if route_to_ide else "zca"
+        job["fallback_reason"] = (
+            err_str
+            if route_to_ide
+            else ("Подключение к Antigravity отключено пользователем" if is_channel_exhausted else None)
+        )
+        if route_to_ide:
+            job["ide_notice"] = (
+                f"Конвейер ZCA исчерпал доступные каналы (причина: {err_str}), "
+                f"дальнейшая генерация выполняется силами IDE."
+            )
+            activity_tracker.set_ide_fallback_notice(err_str, job_id=job_id)
+            activity_tracker.log_event(
+                req_id=job_id,
+                status="info",
+                source="MCP",
+                action="fallback_to_ide",
+                provider="antigravity",
+                channel="Antigravity IDE",
+                contour="google:antigravity",
+                role_tag="architect",
+                detail=err_str,
+            )
+            logger.warning(f"[ZCA -> IDE Fallback] [google:antigravity] {err_str}")
+        job["logs"].append(f"[{job['status']}] {err_str}")
         job["updated_at"] = time.time()
         logger.error(f"[MCP] Autonomous pipeline job '{job_id}' failed: {exc}")
+    finally:
+        _pipeline_tasks.pop(job_id, None)
 
 
 async def execute_tool(
@@ -603,7 +912,7 @@ async def execute_tool(
             req_id=job_id, status="started", source="MCP",
             action="mcp.start_cascade", requested_model="cascade:architect",
         )
-        asyncio.create_task(_run_cascade_job(job_id, task))
+        _cascade_tasks[job_id] = asyncio.create_task(_run_cascade_job(job_id, task))
         return json.dumps(
             {
                 "job_id": job_id,
@@ -653,7 +962,7 @@ async def execute_tool(
             "result": None,
             "error": None,
         }
-        asyncio.create_task(_run_autonomous_pipeline_job(job_id, task, workspace_dir))
+        _pipeline_tasks[job_id] = asyncio.create_task(_run_autonomous_pipeline_job(job_id, task, workspace_dir))
         return json.dumps({"job_id": job_id, "status": "running"}, ensure_ascii=False)
 
     elif name == "get_pipeline_status":
@@ -664,6 +973,14 @@ async def execute_tool(
                 {"job_id": job_id, "status": "not_found", "error": f"Задача '{job_id}' не найдена."},
                 ensure_ascii=False,
             )
+        res_obj = job.get("result") or {}
+        compute_owner = job.get("compute_owner") or res_obj.get("compute_owner") or ("ide_fallback" if job["status"] == "fallback_to_ide" else "zca")
+        fb_reason = job.get("fallback_reason") or res_obj.get("fallback_reason")
+        ide_notice = job.get("ide_notice") or (
+            f"Конвейер ZCA исчерпал доступные каналы (причина: {fb_reason}), дальнейшая генерация выполняется силами IDE."
+            if compute_owner == "ide_fallback" and fb_reason
+            else None
+        )
         return json.dumps(
             {
                 "job_id": job["job_id"],
@@ -671,13 +988,39 @@ async def execute_tool(
                 "step": job["step"],
                 "tier": job["tier"],
                 "module": job.get("module", ""),
+                "questions": job.get("questions", []),
                 "elapsed_s": round(time.time() - float(job["started_at"]), 1),
                 "recent_logs": job.get("logs", [])[-10:],
+                "routing_decisions": job.get("routing_decisions", [])[-15:],
+                "downgraded": bool(job.get("downgraded", False)),
+                "compute_owner": compute_owner,
+                "fallback_reason": fb_reason,
+                "ide_notice": ide_notice,
+                "orchestration_mode": job.get("orchestration_mode") or res_obj.get("orchestration_mode"),
+                "needs_polish": bool(job.get("needs_polish") or res_obj.get("needs_polish")),
+                "polish_hints": job.get("polish_hints") or res_obj.get("polish_hints") or [],
                 "result": job["result"],
                 "error": job["error"],
             },
             ensure_ascii=False,
         )
+
+    elif name == "reply_to_pipeline":
+        job_id = str(arguments.get("job_id") or "").strip()
+        answer = str(arguments.get("answer") or "делай на свой вкус").strip()
+        job = _pipeline_jobs.get(job_id)
+        if not job:
+            return json.dumps({"job_id": job_id, "status": "not_found"}, ensure_ascii=False)
+        job["_user_answer"] = answer
+        job["user_answer"] = answer
+        if job.get("status") == "waiting_for_user":
+            job["status"] = "running"
+        job["updated_at"] = time.time()
+        job["logs"].append(f"[user_reply] {answer[:120]}")
+        evt = job.get("_reply_event")
+        if evt is not None:
+            evt.set()
+        return json.dumps({"job_id": job_id, "status": "resumed", "answer": answer}, ensure_ascii=False)
 
     elif name == "cascade_architect":
         task = arguments.get("task", "")
@@ -881,13 +1224,7 @@ async def execute_tool(
     elif name == "zca_delegate":
         if not _is_offloading_enabled(_orchestrator):
             return _OFFLOAD_DISABLED_RESPONSE
-        prompt = arguments.get("prompt", "")
-        if not prompt:
-            return "Ошибка: параметр 'prompt' обязателен."
-        context = arguments.get("context", "") or ""
-        profile = (arguments.get("profile") or "fast").strip().lower()
-        full_prompt = f"{prompt}\n\nКонтекст:\n{context}" if context.strip() else prompt
-        return await _run_offload_query("zca_delegate", full_prompt, profile, mcp_req_id)
+        return await execute_zca_delegate(_orchestrator, arguments, mcp_req_id)
 
     elif name == "zca_summarize_logs":
         if not _is_offloading_enabled(_orchestrator):
@@ -917,6 +1254,20 @@ async def execute_tool(
             f"Напиши чистые unit-тесты на pytest для следующего кода.{req_block}\n\n```python\n{target_code}\n```"
         )
         return await _run_offload_query("zca_generate_tests", full_prompt, profile, mcp_req_id)
+
+    elif name == "zca_rework_from_ide":
+        from core.pipeline import execute_ide_rework
+        res = await execute_ide_rework(
+            workspace_dir=str(arguments.get("workspace_dir") or "."),
+            target_file=str(arguments.get("target_file") or ""),
+            issues=arguments.get("issues"),
+            task_id=arguments.get("task_id"),
+            current_code=arguments.get("current_code"),
+            mode=arguments.get("mode"),
+            max_reworks=arguments.get("max_reworks"),
+            orchestrator=_orchestrator,
+        )
+        return json.dumps(res, ensure_ascii=False)
 
     return f"Неизвестный инструмент: '{name}'"
 

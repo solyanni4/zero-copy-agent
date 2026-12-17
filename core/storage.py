@@ -28,9 +28,9 @@ PRICE_BENCHMARKS = {
 }
 
 def get_db_path() -> Path:
-    """Returns path to SQLite database in ZCA_DATA_DIR or standard user appdata / config directory."""
-    if os.getenv("ZCA_DATA_DIR", "").strip():
-        from core.config import get_data_dir
+    """Returns path to SQLite database in isolated data_dir or standard user appdata / config directory."""
+    from core.config import get_data_dir, is_isolated_workspace_active
+    if is_isolated_workspace_active():
         return get_data_dir() / "analytics.db"
     if sys.platform == "win32":
         base_dir = Path(os.getenv("LOCALAPPDATA", Path.home())) / "zero-copy-agent"

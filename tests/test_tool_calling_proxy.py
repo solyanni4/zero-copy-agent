@@ -335,7 +335,7 @@ def test_gemini_function_call_to_openai_tool_calls_non_stream_and_stream():
         mesh.clear()
 
 
-def test_ide_tools_never_fall_back_to_cascade_text_or_standby_and_ollama_uses_api_chat():
+def test_ide_tools_never_fall_back_to_cascade_text_or_standby_and_ollama_uses_api_chat(monkeypatch):
     """
     Verify:
     - mode='cascade' / model='cascade:architect' with tools never wraps request into cascade text prompt or Standby.
@@ -343,6 +343,8 @@ def test_ide_tools_never_fall_back_to_cascade_text_or_standby_and_ollama_uses_ap
     - Ollama target with tools uses /api/chat and returns OpenAI tool_calls.
     - Unbacked model with tools raises explicit HTTP error instead of returning Standby/Demo text.
     """
+    from core.config import config as app_cfg, ExecutionProfile
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.WEB_LOCAL)
     client = TestClient(main.app)
     mesh.clear()
     activity_tracker.clear()

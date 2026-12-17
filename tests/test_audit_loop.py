@@ -255,7 +255,7 @@ async def test_cascade_exhaustion_escalated():
     engine.responses = [
         "### Plan: Complex Cryptographic Ledger.",
         '```json\n{"verdict": "REJECT", "issues": [{"file": "ledger.py", "severity": "critical", "description": "Missing digital signature verification", "fix_instruction": "Implement ECDSA"}]}\n```',
-        '```json\n{"verdict": "REJECT", "issues": [{"file": "ledger.py", "severity": "critical", "description": "Missing digital signature verification", "fix_instruction": "Implement ECDSA"}]}\n```',
+        '```json\n{"verdict": "REJECT", "issues": [{"file": "ledger.py", "severity": "critical", "description": "Still missing signature check", "fix_instruction": "Implement ECDSA"}]}\n```',
         '```json\n{"verdict": "REJECT", "issues": [{"file": "ledger.py", "severity": "critical", "description": "Still missing signature check", "fix_instruction": "Implement ECDSA"}]}\n```',
     ]
 

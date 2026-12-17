@@ -33,7 +33,7 @@ async def test_registry_filters_only_connected():
     )
     ids = [m.id for m in models]
 
-    assert "gemini-advanced" in ids
+    assert "gemini-4-neon" in ids
     assert "mock-test" in ids
     # Ollama model should NOT be in active list
     assert "qwen2.5-coder:14b" not in ids
@@ -57,7 +57,9 @@ async def test_registry_includes_inactive_when_requested():
     assert "gpt-4o" in all_ids  # Present in full catalog even if inactive
 
 @pytest.mark.asyncio
-async def test_registry_dynamic_aliases_connected():
+async def test_registry_dynamic_aliases_connected(monkeypatch):
+    from core.config import config as app_cfg, ExecutionProfile
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.WEB_LOCAL)
     registry = ModelRegistry(ttl_seconds=0.1)
 
     ollama_online = MockOllamaDriver(connected=True, models=["qwen2.5-coder:14b"])

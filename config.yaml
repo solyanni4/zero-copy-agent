@@ -1,104 +1,121 @@
-version: "1.2.0"
-
+version: "1.5.0"
 server:
-  host: "0.0.0.0"
+  host: 127.0.0.1
   port: 8000
   workers: 1
-
 browser:
   headless: true
-  user_data_dir: "./browser_profile"
-  provider: "gemini" # gemini | chatgpt | claude | deepseek | qwen | grok | mock
+  user_data_dir: ./browser_profile
+  provider: gemini
   timeout_seconds: 60
-
+  max_active_contexts: 3
+  auto_launch_browser: true
+  background_browser_headless: true
+  preferred_browser: null
+  browser_executable_path: null
 models:
-  default: "gemini-advanced"
+  default: gemini-advanced
   available:
-    - id: "gemini-advanced"
-      name: "Google Gemini Advanced (Thinking & Web)"
-      provider: "gemini"
-    - id: "gemini-2.5-flash"
-      name: "Google Gemini 2.5 Flash"
-      provider: "gemini"
-    - id: "gpt-4o"
-      name: "OpenAI GPT-4o (ChatGPT Plus)"
-      provider: "chatgpt"
-    - id: "gpt-4o-mini"
-      name: "OpenAI GPT-4o Mini (Free / Plus)"
-      provider: "chatgpt"
-    - id: "chatgpt-plus"
-      name: "OpenAI ChatGPT Plus"
-      provider: "chatgpt"
-    - id: "claude-3-7-sonnet"
-      name: "Anthropic Claude 3.7 Sonnet (Thinking)"
-      provider: "claude"
-    - id: "claude-pro"
-      name: "Anthropic Claude Pro"
-      provider: "claude"
-    - id: "deepseek-chat"
-      name: "DeepSeek V3 (Chat)"
-      provider: "deepseek"
-    - id: "deepseek-reasoner"
-      name: "DeepSeek R1 (DeepThink)"
-      provider: "deepseek"
-    - id: "qwen-max"
-      name: "Alibaba Qwen Max"
-      provider: "qwen"
-    - id: "qwen-coder"
-      name: "Alibaba Qwen 2.5 Coder"
-      provider: "qwen"
-    - id: "qwq"
-      name: "Alibaba Qwen QwQ"
-      provider: "qwen"
-    - id: "grok-3"
-      name: "xAI Grok 3"
-      provider: "grok"
-    - id: "grok-3-mini"
-      name: "xAI Grok 3 Mini"
-      provider: "grok"
-    - id: "mock-test"
-      name: "Zero-Copy Mock Engine (Instant Test)"
-      provider: "mock"
-
+  - id: gemini-advanced
+    name: Google Gemini Advanced (Thinking & Web)
+    provider: gemini
+  - id: gemini-2.5-flash
+    name: Google Gemini 2.5 Flash
+    provider: gemini
+  - id: gpt-4o
+    name: OpenAI GPT-4o (ChatGPT Plus)
+    provider: chatgpt
+  - id: gpt-4o-mini
+    name: OpenAI GPT-4o Mini (Free / Plus)
+    provider: chatgpt
+  - id: chatgpt-plus
+    name: OpenAI ChatGPT Plus
+    provider: chatgpt
+  - id: claude-3-7-sonnet
+    name: Anthropic Claude 3.7 Sonnet (Thinking)
+    provider: claude
+  - id: claude-pro
+    name: Anthropic Claude Pro
+    provider: claude
+  - id: deepseek-chat
+    name: DeepSeek V3 (Chat)
+    provider: deepseek
+  - id: deepseek-reasoner
+    name: DeepSeek R1 (DeepThink)
+    provider: deepseek
+  - id: qwen-max
+    name: Alibaba Qwen Max
+    provider: qwen
+  - id: qwen-coder
+    name: Alibaba Qwen 2.5 Coder
+    provider: qwen
+  - id: qwq
+    name: Alibaba Qwen QwQ
+    provider: qwen
+  - id: grok-3
+    name: xAI Grok 3
+    provider: grok
+  - id: grok-3-mini
+    name: xAI Grok 3 Mini
+    provider: grok
+  - id: mock-test
+    name: Zero-Copy Mock Engine (Instant Test)
+    provider: mock
 obsidian:
   enabled: true
-  vault_path: ""
-
+  vault_path: ''
 ux:
   inject_model_signature: true
   header_attribution: true
   hide_inactive_models: true
   display_names_override: {}
-
 cascade:
   max_rework_iterations: 2
   enable_local_gate: true
   enable_architect_audit: true
-  hard_gate_cmd: "python -m py_compile"
-  mode: "auto"
+  architect_model: gemini-4-neon
+  coder_model: qwen2.5-coder:14b
+  auditor_model: qwen2.5-coder:14b
+  executor_model: null
+  reviewer_model: claude-sonnet-5-5
+  hard_gate_cmd: python -m pytest tests/
+  mode: auto
   planner:
-    primary: "gemini-4-neon"
+    primary: gemini-4-neon
     fallback_order:
-      - "deepseek-reasoner"
-      - "claude-3-7-sonnet"
-      - "gemini-advanced"
+    - deepseek-reasoner
+    - claude-3-7-sonnet
   coder:
-    primary: "qwen2.5-coder:14b"
+    primary: qwen2.5-coder:14b
     fallback_order:
-      - "qwen-coder"
-      - "deepseek-chat"
-      - "gpt-4o"
+    - deepseek-chat
   reviewer:
-    primary: "gemini-4-neon"
+    primary: qwen2.5-coder:14b
     fallback_order:
-      - "chatgpt-plus"
-      - "grok-3"
-      - "claude-3-7-sonnet"
+    - gpt-4o
   fallback_order:
-    - "gemini"
-    - "deepseek"
-    - "qwen"
-    - "chatgpt"
-    - "grok"
-    - "claude"
-    - "ollama"
+  - gemini
+  - ollama
+policies:
+  dlp_enabled: true
+  air_gapped: false
+  compression_enabled: true
+  mode: auto
+  breakpoint_enabled: false
+  offloading_enabled: true
+  auto_launch_ollama: false
+  ollama_binary_path: null
+  max_rework_iterations: 2
+  active_model: gemini-4-hydrogen
+  architect_model: gemini-4-neon
+  executor_model: qwen2.5-coder:14b
+  reviewer_model: qwen2.5-coder:14b
+execution:
+  profile: web_only
+  auto_select_hybrid: true
+  explicit_web_only: false
+  cross_provider_fallback: false
+  log_full_sessions: false
+prompt_translation:
+  enabled: false
+  min_chars: 2500

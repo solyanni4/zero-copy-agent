@@ -241,12 +241,29 @@ def safe_update_json(file_path: Path, update_fn, target: str, dry_run: bool = Fa
 # IDE Detectors & Configurator Logic
 # ==============================================================================
 
+def _is_antigravity_enabled_by_user() -> bool:
+    try:
+        from core.config import is_ide_enabled
+        return bool(is_ide_enabled("antigravity"))
+    except Exception:
+        return True
+
+
+def _is_target_enabled_by_user(target_key: str) -> bool:
+    try:
+        from core.config import is_ide_enabled
+        return bool(is_ide_enabled(target_key))
+    except Exception:
+        return True
+
+
 def detect_antigravity() -> Dict[str, Any]:
     """Detects Google Antigravity (2.0, IDE, CLI, MCP configs)."""
     home = Path.home()
     mcp_config = home / ".gemini" / "config" / "mcp_config.json"
     antigravity_dir = home / ".gemini" / "antigravity"
 
+    enabled_by_user = _is_antigravity_enabled_by_user()
     installed = mcp_config.exists() or antigravity_dir.exists()
     configured = False
     details = []
@@ -263,20 +280,45 @@ def detect_antigravity() -> Dict[str, Any]:
         except Exception:
             pass
 
+    if not enabled_by_user:
+        status_label = "disabled_by_user"
+        details_str = "Подключение к Antigravity отключено пользователем"
+    else:
+        status_label = "connected" if configured else ("installed" if installed else "not_found")
+        details_str = "; ".join(details) if details else ("Найдена директория .gemini" if installed else "Не обнаружено")
+
     return {
         "name": "Google Antigravity (Все версии)",
         "installed": installed,
-        "configured": configured,
+        "configured": configured and enabled_by_user,
+        "enabled_by_user": enabled_by_user,
+        "status": status_label,
         "mcp_config": mcp_config,
-        "details": "; ".join(details) if details else ("Найдена директория .gemini" if installed else "Не обнаружено")
+        "details": details_str,
     }
 
 
-def configure_antigravity(dry_run: bool = False) -> Tuple[bool, str]:
+def _resolve_active_port(port: Optional[int] = None) -> int:
+    if port is not None:
+        try:
+            p = int(port)
+            if 1 <= p <= 65535:
+                return p
+        except (TypeError, ValueError):
+            pass
+    try:
+        from core.config import config as app_cfg
+        return int(getattr(getattr(app_cfg, "server", None), "port", 8000) or 8000)
+    except Exception:
+        return 8000
+
+
+def configure_antigravity(dry_run: bool = False, port: Optional[int] = None) -> Tuple[bool, str]:
     """
     Configures Antigravity MCP server with 100% self-protection.
     Guarantees 'homelab-brain-orchestrator' and existing servers are NEVER altered or deleted.
     """
+    active_port = _resolve_active_port(port)
     home = Path.home()
     mcp_config = home / ".gemini" / "config" / "mcp_config.json"
 
@@ -286,7 +328,7 @@ def configure_antigravity(dry_run: bool = False) -> Tuple[bool, str]:
 
         # Streamable HTTP endpoint for Antigravity
         data["mcpServers"]["zero-copy-agent"] = {
-            "url": "http://127.0.0.1:8000/mcp"
+            "url": f"http://127.0.0.1:{active_port}/mcp"
         }
         return data
 
@@ -298,7 +340,7 @@ def configure_antigravity(dry_run: bool = False) -> Tuple[bool, str]:
         env_helper.parent.mkdir(parents=True, exist_ok=True)
         env_content = (
             "# Zero-Copy Agent Environment for Antigravity CLI (agy)\n"
-            "$env:OPENAI_API_BASE = \"http://127.0.0.1:8000/v1\"\n"
+            f"$env:OPENAI_API_BASE = \"http://127.0.0.1:{active_port}/v1\"\n"
             "$env:OPENAI_API_KEY = \"sk-zero-copy\"\n"
             "Write-Host \"[OK] Переменные окружения для Antigravity CLI настроены!\" -ForegroundColor Green\n"
         )
@@ -344,15 +386,16 @@ def detect_vscode() -> Dict[str, Any]:
     }
 
 
-def configure_vscode(dry_run: bool = False) -> Tuple[bool, str]:
+def configure_vscode(dry_run: bool = False, port: Optional[int] = None) -> Tuple[bool, str]:
     """Configures VS Code Continue 2.0 configuration with full models."""
+    active_port = _resolve_active_port(port)
     home = Path.home()
     continue_yaml = home / ".continue" / "config.yaml"
     continue_yaml.parent.mkdir(parents=True, exist_ok=True)
 
     backup_path = history_manager.record_backup("vscode", continue_yaml)
 
-    yaml_template = """name: Zero-Copy Config
+    yaml_template = f"""name: Zero-Copy Config
 version: 1.0.0
 schema: v1
 
@@ -360,16 +403,16 @@ models:
   - name: Gemini 4 Neon (Deeper Analysis)
     provider: openai
     model: gemini-4-neon
-    apiBase: http://127.0.0.1:8000/v1
+    apiBase: http://127.0.0.1:{active_port}/v1
     apiKey: sk-zero-copy
     roles:
       - chat
       - edit
 
-  - name: Gemini Advanced (Zero-Copy)
+  - name: Gemini 4 Hydrogen (Fast Web)
     provider: openai
-    model: gemini-advanced
-    apiBase: http://127.0.0.1:8000/v1
+    model: gemini-4-hydrogen
+    apiBase: http://127.0.0.1:{active_port}/v1
     apiKey: sk-zero-copy
     roles:
       - chat
@@ -378,7 +421,7 @@ models:
   - name: Cascade Architect (Blueprint -> Code)
     provider: openai
     model: cascade:architect
-    apiBase: http://127.0.0.1:8000/v1
+    apiBase: http://127.0.0.1:{active_port}/v1
     apiKey: sk-zero-copy
     roles:
       - chat
@@ -387,7 +430,7 @@ models:
   - name: ChatGPT Plus / GPT-4o (Zero-Copy)
     provider: openai
     model: gpt-4o
-    apiBase: http://127.0.0.1:8000/v1
+    apiBase: http://127.0.0.1:{active_port}/v1
     apiKey: sk-zero-copy
     roles:
       - chat
@@ -396,7 +439,7 @@ models:
   - name: Claude 3.7 Sonnet (Zero-Copy)
     provider: openai
     model: claude-3-7-sonnet
-    apiBase: http://127.0.0.1:8000/v1
+    apiBase: http://127.0.0.1:{active_port}/v1
     apiKey: sk-zero-copy
     roles:
       - chat
@@ -447,8 +490,9 @@ def detect_cursor() -> Dict[str, Any]:
     }
 
 
-def configure_cursor(dry_run: bool = False) -> Tuple[bool, str]:
+def configure_cursor(dry_run: bool = False, port: Optional[int] = None) -> Tuple[bool, str]:
     """Configures Cursor MCP Server (SSE transport)."""
+    active_port = _resolve_active_port(port)
     home = Path.home()
     cursor_mcp = home / ".cursor" / "mcp.json"
 
@@ -456,7 +500,7 @@ def configure_cursor(dry_run: bool = False) -> Tuple[bool, str]:
         if "mcpServers" not in data:
             data["mcpServers"] = {}
         data["mcpServers"]["zero-copy-agent"] = {
-            "url": "http://127.0.0.1:8000/sse"
+            "url": f"http://127.0.0.1:{active_port}/sse"
         }
         return data
 
@@ -496,8 +540,9 @@ def detect_windsurf() -> Dict[str, Any]:
     }
 
 
-def configure_windsurf(dry_run: bool = False) -> Tuple[bool, str]:
+def configure_windsurf(dry_run: bool = False, port: Optional[int] = None) -> Tuple[bool, str]:
     """Configures Windsurf MCP Server (SSE transport)."""
+    active_port = _resolve_active_port(port)
     home = Path.home()
     windsurf_mcp = home / ".codeium" / "windsurf" / "mcp_config.json"
 
@@ -505,7 +550,7 @@ def configure_windsurf(dry_run: bool = False) -> Tuple[bool, str]:
         if "mcpServers" not in data:
             data["mcpServers"] = {}
         data["mcpServers"]["zero-copy-agent"] = {
-            "url": "http://127.0.0.1:8000/sse"
+            "url": f"http://127.0.0.1:{active_port}/sse"
         }
         return data
 
@@ -833,7 +878,7 @@ def configure_jetbrains(dry_run: bool = False, port: int = 8000) -> Tuple[bool, 
 
     snippet_data = {
         "name": "zero-copy-agent",
-        "version": "1.2.0",
+        "version": "1.4.0",
         "description": "JetBrains AI Assistant / Junie / Custom Models & MCP Configuration",
         "openai_endpoint": {
             "name": "zero-copy-agent OpenAI Gateway",
@@ -1051,56 +1096,68 @@ def print_scan_report():
     print("=" * 65 + "\n")
 
 
-def configure_targets(targets: List[str], dry_run: bool = False) -> List[Tuple[str, bool, str]]:
-    """Configures requested targets safely, skipping uninstalled IDEs in batch mode."""
+def configure_targets(
+    targets: List[str],
+    dry_run: bool = False,
+    port: Optional[int] = None,
+    respect_user_toggles: bool = True,
+) -> List[Tuple[str, bool, str]]:
+    """Configures requested targets safely, skipping uninstalled or user-disabled IDEs."""
+    active_port = _resolve_active_port(port)
     results = []
     target_set = set(targets)
     scanned = scan_all()
 
     if "all" in target_set:
-        target_set = {k for k, v in scanned.items() if v.get("installed", False)}
+        target_set = {
+            k for k, v in scanned.items()
+            if v.get("installed", False) and (not respect_user_toggles or _is_target_enabled_by_user(k))
+        }
         if not target_set:
-            return [("Сканер сред", False, "Установленных IDE на компьютере не найдено")]
+            return [("Сканер сред", False, "Установленных или разрешённых IDE на компьютере не найдено")]
 
     if "antigravity" in target_set:
-        ok, msg = configure_antigravity(dry_run=dry_run)
-        results.append(("Google Antigravity", ok, msg))
+        if respect_user_toggles and not _is_antigravity_enabled_by_user():
+            results.append(("Google Antigravity", False, "Пропущено: подключение к Antigravity отключено пользователем"))
+        else:
+            ok, msg = configure_antigravity(dry_run=dry_run, port=active_port)
+            results.append(("Google Antigravity", ok, msg))
 
     if "vscode" in target_set:
-        ok, msg = configure_vscode(dry_run=dry_run)
+        ok, msg = configure_vscode(dry_run=dry_run, port=active_port)
         results.append(("Visual Studio Code", ok, msg))
 
     if "cursor" in target_set:
         if scanned.get("cursor", {}).get("installed"):
-            ok, msg = configure_cursor(dry_run=dry_run)
+            ok, msg = configure_cursor(dry_run=dry_run, port=active_port)
             results.append(("Cursor IDE", ok, msg))
         else:
             results.append(("Cursor IDE", False, "Пропущено: Cursor IDE не установлен"))
 
     if "windsurf" in target_set:
         if scanned.get("windsurf", {}).get("installed"):
-            ok, msg = configure_windsurf(dry_run=dry_run)
+            ok, msg = configure_windsurf(dry_run=dry_run, port=active_port)
             results.append(("Windsurf", ok, msg))
         else:
             results.append(("Windsurf", False, "Пропущено: Windsurf не установлен"))
 
     if "claude" in target_set:
         if scanned.get("claude", {}).get("installed"):
-            ok, msg = configure_claude(dry_run=dry_run)
+            ok, msg = configure_claude(dry_run=dry_run, port=active_port)
             results.append(("Claude Desktop / Code", ok, msg))
         else:
             results.append(("Claude Desktop / Code", False, "Пропущено: Claude не установлен"))
 
     if "aider" in target_set:
         if scanned.get("aider", {}).get("installed"):
-            ok, msg = configure_aider(dry_run=dry_run)
+            ok, msg = configure_aider(dry_run=dry_run, port=active_port)
             results.append(("Aider CLI", ok, msg))
         else:
             results.append(("Aider CLI", False, "Пропущено: Aider CLI не установлен"))
 
     if "jetbrains" in target_set:
         if scanned.get("jetbrains", {}).get("installed") or "jetbrains" in targets:
-            ok, msg = configure_jetbrains(dry_run=dry_run)
+            ok, msg = configure_jetbrains(dry_run=dry_run, port=active_port)
             results.append(("JetBrains IDEs", ok, msg))
         else:
             results.append(("JetBrains IDEs", False, "Пропущено: JetBrains IDE не установлены"))
@@ -1311,6 +1368,22 @@ def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optio
     last_version = state.get("version")
     known_configured_paths = state.get("configured_paths", {})
 
+    try:
+        from core.config import config as app_cfg, normalize_ide_auto_connect_policy
+        ide_policy = normalize_ide_auto_connect_policy(
+            getattr(getattr(app_cfg, "ide_integrations", None), "auto_connect_policy", "allowed_only")
+        )
+    except Exception:
+        ide_policy = "allowed_only"
+
+    if ide_policy == "manual":
+        return {
+            "status": "skipped",
+            "version": current_version,
+            "reason": "Автосинхронизация отключена политикой (manual)",
+            "synced_targets": [],
+        }
+
     scanned = scan_all()
     version_changed = (last_version != current_version)
     targets_to_sync = []
@@ -1319,11 +1392,11 @@ def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optio
     if version_changed:
         reasons.append(f"Обновление версии {last_version or 'unknown'} -> {current_version}")
         for target_key, info in scanned.items():
-            if info.get("installed", False):
+            if info.get("installed", False) and _is_target_enabled_by_user(target_key):
                 targets_to_sync.append(target_key)
     else:
         for target_key, info in scanned.items():
-            if not info.get("installed", False):
+            if not info.get("installed", False) or not _is_target_enabled_by_user(target_key):
                 continue
 
             target_path = str(info.get("mcp_config") or info.get("path") or "")
@@ -1333,7 +1406,7 @@ def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optio
                 targets_to_sync.append(target_key)
                 reasons.append(f"Новая или ненастроенная среда: {info.get('name', target_key)}")
 
-    targets_to_sync = list(dict.fromkeys(targets_to_sync))
+    targets_to_sync = [t for t in dict.fromkeys(targets_to_sync) if _is_target_enabled_by_user(t)]
 
     if not targets_to_sync:
         return {
@@ -1343,7 +1416,7 @@ def sync_ide_if_needed(current_version: str, port: int = 8000, state_file: Optio
             "synced_targets": []
         }
 
-    results = configure_targets(targets_to_sync, dry_run=False)
+    results = configure_targets(targets_to_sync, dry_run=False, port=port)
     synced_targets = [name for name, ok, _ in results if ok]
 
     updated_configured_paths = dict(known_configured_paths)

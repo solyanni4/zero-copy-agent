@@ -95,9 +95,19 @@ class GeminiWebCookiesDriver:
         self.secure_1psidts: Optional[str] = psidts_clean if psidts_clean else None
         self.raw_proxy = proxy or "auto"
         self.resolved_proxy: Optional[str] = resolve_http_proxy(self.raw_proxy)
-        self._lock = asyncio.Lock()
+        self._loop_locks: Dict[int, asyncio.Lock] = {}
         self._client: Any = None
         self._initialized: bool = False
+
+    @property
+    def _lock(self) -> asyncio.Lock:
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = 0
+        if loop_id not in self._loop_locks:
+            self._loop_locks[loop_id] = asyncio.Lock()
+        return self._loop_locks[loop_id]
 
     def _classify_exception(self, exc: Exception) -> GeminiWebCookiesError:
         """Maps gemini-webapi exceptions to explicit error codes without leaking cookies."""

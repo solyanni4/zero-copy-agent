@@ -128,7 +128,9 @@ async def test_orchestrator_plan_and_execute_passes_real_roles(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_orchestrator_ollama_no_cloud_fallback_and_airgap():
+async def test_orchestrator_ollama_no_cloud_fallback_and_airgap(monkeypatch):
+    from core.config import config as app_cfg, ExecutionProfile
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.WEB_LOCAL)
     mock_browser = MagicMock()
     mock_browser.is_ready = True
     mock_browser.query = AsyncMock(return_value="WRONG_CLOUD_FALLBACK")

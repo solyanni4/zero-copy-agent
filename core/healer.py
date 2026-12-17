@@ -24,8 +24,8 @@ logger = logging.getLogger("zcao.healer")
 # Known deprecated model mappings to current replacements
 MODEL_MIGRATIONS: Dict[str, str] = {
     "gemini-1.5-pro": "gemini-2.5-pro",
-    "gemini-1.5-flash": "gemini-2.5-flash",
-    "gemini-1.0-pro": "gemini-advanced",
+    "gemini-1.5-flash": "gemini-3-flash-preview",
+    "gemini-1.0-pro": "gemini-4-neon",
     "gpt-4": "gpt-4o",
     "chatgpt-4": "chatgpt-plus",
     "gpt-3.5-turbo": "gpt-4o-mini",
@@ -35,23 +35,24 @@ MODEL_MIGRATIONS: Dict[str, str] = {
 
 DEFAULT_PROVIDER_MODELS: Dict[str, List[str]] = {
     "gemini": [
-        "gemini-advanced",
-        "gemini-4-hydrogen",
         "gemini-4-neon",
-        "gemini-4-argon",
-        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
+        "gemini-3.1-pro-preview",
+    ],
+    "aistudio-web": [
+        "gemini-4-neon",
+        "gemini-4-hydrogen",
+        "gemini-3.8-flash",
+        "gemma-4-31b-it",
+        "gemma-4-26b-a4b-it",
+        "gemini-3.5-flash-lite",
     ],
     "google": [
-        "gemini-4-hydrogen",
         "gemini-4-neon",
-        "gemini-4-argon",
-        "gemini-4-carbon",
+        "gemini-4-hydrogen",
         "gemini-3.8-flash",
-        "gemini-2.5-pro",
-        "gemini-2.5-flash",
+        "gemini-3.1-pro-preview",
     ],
     "chatgpt": ["gpt-4o", "gpt-4o-mini", "chatgpt-plus"],
     "claude": ["claude-3-7-sonnet", "claude-pro"],
@@ -78,6 +79,8 @@ class AccountSubscription(BaseModel):
     protocol: Optional[str] = None  # "openai_compatible" | "anthropic" | "gemini"
     auth_type: str = "browser_session"  # "api_key" | "browser_session" | "local"
     status: str = "active"  # "active" | "expired" | "disabled"
+    enabled: bool = True
+    project_id: Optional[str] = None
     alias: Optional[str] = None
     api_key: Optional[str] = None
     secure_1psid: Optional[str] = None
@@ -103,9 +106,10 @@ class ConfigHealer:
     """Manages schema validation, self-healing, and atomic persistence for subscriptions."""
 
     def __init__(self, target_path: Optional[Path] = None):
+        from core.config import is_isolated_workspace_active
         if target_path is not None:
             self.target_path = target_path
-        elif os.getenv("ZCA_DATA_DIR", "").strip():
+        elif is_isolated_workspace_active():
             self.target_path = get_data_dir() / "subscriptions.yaml"
         else:
             self.target_path = get_runtime_cwd() / "subscriptions.yaml"

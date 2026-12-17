@@ -40,7 +40,7 @@ def test_healer_migrates_deprecated_model_ids(tmp_path: Path):
     model_ids = [m.id for m in acc.models]
 
     assert "gemini-2.5-pro" in model_ids
-    assert "gemini-2.5-flash" in model_ids
+    assert "gemini-3-flash-preview" in model_ids
     assert "gpt-4o" in model_ids
     assert any("Migrated deprecated model ID" in m for m in mods)
 

@@ -16,3 +16,11 @@ dist/
 *.db
 *.exe
 .zca/
+dist_*/
+quota_state.json
+user_settings.json
+zca_logs*.jsonl
+zca_logs*.state.json
+activity_events.jsonl
+web_sessions.jsonl
+semantic_clusters_cache.json

@@ -14,7 +14,7 @@ class ChatMessage(BaseModel):
 class ChatCompletionRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
 
-    model: str = "gemini-advanced"
+    model: str = "gemini-3-flash-preview"
     messages: List[ChatMessage]
     temperature: Optional[float] = 0.7
     top_p: Optional[float] = 1.0
@@ -104,6 +104,7 @@ class ModelCard(BaseModel):
     object: str = "model"
     created: int = 1731500000
     owned_by: str = "zero-copy-agent"
+    contour: Optional[str] = None
 
 class ModelListResponse(BaseModel):
     object: str = "list"

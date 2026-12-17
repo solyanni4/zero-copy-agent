@@ -1,8 +1,9 @@
 """
 Web Driver for Google Gemini Advanced (https://gemini.google.com/app).
 """
-import re
 import asyncio
+import os
+import re
 from typing import AsyncGenerator, Tuple
 from core.drivers.base import BaseDriver
 
@@ -123,11 +124,15 @@ class GeminiDriver(BaseDriver):
             # Fallback to Enter key
             await self.page.keyboard.press("Enter")
 
-        # 5. Wait for new generation
+        # 5. Wait for new generation with upper watchdog & streaming stall detector
         await asyncio.sleep(2)
-        max_wait = 300
+        max_wait = int(os.getenv("ZCA_WEB_WATCHDOG_TIMEOUT_S", "165"))
+        stall_timeout = float(os.getenv("ZCA_WEB_STALL_TIMEOUT_S", "75"))
         waited = 0
         last_text = ""
+        last_seen_len = 0
+        last_raw_len = 0
+        last_growth_at = 0
         saw_generation_signal = False
         while waited < max_wait:
             await asyncio.sleep(1)
@@ -138,9 +143,29 @@ class GeminiDriver(BaseDriver):
             )
             if stop_btn:
                 saw_generation_signal = True
+                if waited % 3 == 0:
+                    cur_c, cur_t = await self._snapshot_response_state()
+                    raw_len = await self._snapshot_raw_progress_len()
+                    is_fresh = bool(cur_t) and (cur_c > prev_count or cur_t != prev_text)
+                    grew_clean = is_fresh and len(cur_t) > last_seen_len
+                    grew_raw = raw_len > last_raw_len
+                    if grew_clean:
+                        last_seen_len = len(cur_t)
+                    if grew_raw:
+                        last_raw_len = raw_len
+                    if grew_clean or grew_raw:
+                        last_growth_at = waited
+                if waited - last_growth_at >= stall_timeout:
+                    raise TimeoutError(
+                        f"Watchdog: генерация Gemini зависла (нет прироста текста {int(stall_timeout)}s)"
+                    )
                 continue
 
             cur_count, current_text = await self._snapshot_response_state()
+            raw_len = await self._snapshot_raw_progress_len()
+            if raw_len > last_raw_len:
+                last_raw_len = raw_len
+                last_growth_at = waited
             is_new_response = (
                 bool(current_text)
                 and (
@@ -149,10 +174,17 @@ class GeminiDriver(BaseDriver):
                     or saw_generation_signal
                 )
             )
+            if current_text and is_new_response and len(current_text) != last_seen_len:
+                last_seen_len = len(current_text)
+                last_growth_at = waited
             if waited > 3 and is_new_response:
                 if current_text == last_text:
                     return current_text
                 last_text = current_text
+            if waited - last_growth_at >= stall_timeout and not current_text and raw_len == 0:
+                raise TimeoutError(
+                    f"Watchdog: ответ от Gemini не начал формироваться за {int(stall_timeout)}s"
+                )
 
         if not last_text:
             raise TimeoutError(f"Превышен таймаут ожидания DOM-ответа от Gemini ({max_wait}s) или ответ пуст.")
@@ -167,13 +199,20 @@ class GeminiDriver(BaseDriver):
 
     @staticmethod
     def _clean_thoughts_text(raw: str) -> str:
-        """Strips serialized <model-thoughts> tags from extracted Gemini response text."""
+        """Strips serialized <model-thoughts> tags and Gemini UI code-block chrome lines."""
         cleaned = re.sub(r"<model-thoughts>[\s\S]*?</model-thoughts>", "", raw or "", flags=re.IGNORECASE)
         cleaned = re.sub(r"</?model-thoughts>", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(
+            r"^\s*(?:Code snippet|Фрагмент кода|Copy code|Download|Скачать|Скопировать код|Копировать код|"
+            r"Use code with caution\.?|Используйте код с осторожностью\.?)\s*:?\s*$",
+            "",
+            cleaned,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
         return cleaned.strip()
 
     async def _extract_element_clean_text(self, elem) -> str:
-        """Extracts inner text of Gemini response element excluding <model-thoughts>, UI buttons, and chips while preserving paragraph breaks."""
+        """Extracts inner text of Gemini response element excluding <model-thoughts>, UI buttons, chips, and code-block chrome."""
         try:
             raw_clean = await elem.evaluate(
                 """(el) => {
@@ -182,7 +221,11 @@ class GeminiDriver(BaseDriver):
                     clone.querySelectorAll(
                         'model-thoughts, .model-thoughts, [data-test-id*="thoughts"], .thoughts-container, ' +
                         'button, [role="button"], .suggestion-chip, .quick-reply-chip, ' +
-                        '.response-footer, .message-actions, [data-testid*="action"], [data-testid*="feedback"]'
+                        '.response-footer, .message-actions, [data-testid*="action"], [data-testid*="feedback"], ' +
+                        '.code-block-decoration, .code-block-header, [data-test-id*="code-block-header"], ' +
+                        '[class*="code-block-header"], [class*="code-block-decoration"], ' +
+                        '.code-block-footer, [class*="code-block-footer"], .disclaimer, [class*="disclaimer"], ' +
+                        '.copy-button, [aria-label*="Copy code"], [aria-label*="Скопировать"]'
                     ).forEach(n => n.remove());
 
                     const walk = (node) => {
@@ -213,6 +256,29 @@ class GeminiDriver(BaseDriver):
             pass
         text = await elem.inner_text()
         return self._clean_thoughts_text(text)
+
+    async def _snapshot_raw_progress_len(self) -> int:
+        """Measures raw DOM text length (including <model-thoughts>) to avoid killing active thinking turns."""
+        if not self.page or not hasattr(self.page, "evaluate"):
+            return 0
+        try:
+            raw_len = await self.page.evaluate(
+                """() => {
+                    const sels = ['.model-response-text', 'message-content', '.response-container-content', 'div.markdown', 'model-thoughts'];
+                    let maxLen = 0;
+                    for (const s of sels) {
+                        const els = document.querySelectorAll(s);
+                        if (els && els.length) {
+                            const txt = els[els.length - 1].innerText || els[els.length - 1].textContent || '';
+                            if (txt.length > maxLen) maxLen = txt.length;
+                        }
+                    }
+                    return maxLen;
+                }"""
+            )
+            return int(raw_len or 0)
+        except Exception:
+            return 0
 
     async def _snapshot_response_state(self) -> Tuple[int, str]:
         """Captures current response count and sanitized last response text before/during generation."""

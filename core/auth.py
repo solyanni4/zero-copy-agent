@@ -13,6 +13,7 @@ from core.providers import resolve_http_proxy
 
 PROVIDER_URLS = {
     "gemini": "https://gemini.google.com/app",
+    "aistudio-web": "https://aistudio.google.com/prompts/new_chat",
     "chatgpt": "https://chatgpt.com",
     "claude": "https://claude.ai/chats",
     "deepseek": "https://chat.deepseek.com",

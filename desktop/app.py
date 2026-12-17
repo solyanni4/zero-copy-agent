@@ -21,10 +21,12 @@ else:
     if str(ROOT_DIR) not in sys.path:
         sys.path.insert(0, str(ROOT_DIR))
 
-# Logging configuration
-LOG_DIR = Path(os.getenv("LOCALAPPDATA", str(Path.home()))) / "zero-copy-agent"
+# Logging configuration (honors --data-dir / --workspace / ZCA_DATA_DIR before creating log file)
+from core.config import apply_workspace_dir_from_argv, get_log_file_path
+apply_workspace_dir_from_argv()
+LOG_FILE = get_log_file_path()
+LOG_DIR = LOG_FILE.parent
 LOG_DIR.mkdir(parents=True, exist_ok=True)
-LOG_FILE = LOG_DIR / "zero-copy-agent.log"
 
 logging.basicConfig(
     filename=str(LOG_FILE),
@@ -229,8 +231,20 @@ class SingleInstanceGuard:
 
 class ZeroCopyUnifiedApp:
     def __init__(self, port: int = None, start_hidden: bool = False):
-        self.preferred_port = port or config.server.port or 8000
+        cli_port = None
+        if port is not None:
+            try:
+                p_int = int(port)
+                if 1 <= p_int <= 65535:
+                    cli_port = p_int
+            except (TypeError, ValueError):
+                cli_port = None
+        self._cli_port_override = cli_port is not None
+        self.configured_port = int(getattr(config.server, "port", 8000) or 8000)
+        self.preferred_port = cli_port or self.configured_port or 8000
         self.port = self.preferred_port
+        # Ensure runtime endpoints, banners, and IDE sync use the actual active port
+        config.server.port = self.port
         self.host = config.server.host or "0.0.0.0"
         self.client_host = "127.0.0.1" if self.host in ("0.0.0.0", "::", "") else self.host
         self.api_url = f"http://{self.client_host}:{self.port}/v1"
@@ -431,12 +445,26 @@ class ZeroCopyUnifiedApp:
                 pass
 
     def restart_server(self, icon=None, item=None):
-        """Gracefully restarts local FastAPI/Uvicorn server on the same port without socket hangs."""
+        """Tray-compatible callback (strictly 2 args for pystray.MenuItem) restarting server on current port."""
+        self.restart_server_on_port(new_port=None)
+
+    def restart_server_on_port(self, new_port: int = None):
+        """Gracefully restarts local FastAPI/Uvicorn server on the same or a new port without socket hangs."""
         def _do_restart():
             if not self._restart_lock.acquire(blocking=False):
                 return
             try:
-                logging.info(f"Restarting local server on {self.client_host}:{self.port}...")
+                target_port = self.port
+                if new_port is not None:
+                    try:
+                        cand = int(new_port)
+                        if 1 <= cand <= 65535:
+                            target_port = cand
+                    except (TypeError, ValueError):
+                        pass
+
+                old_port = self.port
+                logging.info(f"Restarting local server on {self.client_host}:{target_port} (was {old_port})...")
                 self._restarting = True
                 self._refresh_tray_menu()
 
@@ -445,17 +473,43 @@ class ZeroCopyUnifiedApp:
                 if self.server_thread and self.server_thread.is_alive() and threading.current_thread() is not self.server_thread:
                     self.server_thread.join(timeout=5.0)
 
-                # Wait briefly until TCP socket is released before rebinding
+                # Wait briefly until previous TCP socket is released before rebinding
                 release_deadline = time.time() + 3.0
                 while time.time() < release_deadline:
                     try:
                         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                             s.settimeout(0.15)
-                            if s.connect_ex((self.client_host, self.port)) != 0:
+                            if s.connect_ex((self.client_host, old_port)) != 0:
                                 break
                     except Exception:
                         break
                     time.sleep(0.1)
+
+                if target_port != old_port:
+                    new_guard = SingleInstanceGuard(port=target_port)
+                    acquired, reason = new_guard.acquire()
+                    if not acquired:
+                        logging.error(f"[Restart] Cannot switch to port {target_port}: {reason}; staying on {old_port}")
+                        self.notify_tray(f"Не удалось переключить порт на {target_port}: {reason}", title="zero-copy-agent")
+                        target_port = old_port
+                    else:
+                        if self._instance_guard is not None:
+                            try:
+                                self._instance_guard.release()
+                            except Exception:
+                                pass
+                        self._instance_guard = new_guard
+                        self.port = target_port
+                        self.preferred_port = target_port
+                        self.configured_port = target_port
+                        self.api_url = f"http://{self.client_host}:{self.port}/v1"
+                        self.mcp_url = f"http://{self.client_host}:{self.port}/sse"
+                        config.server.port = self.port
+                        if self.tray_icon is not None:
+                            try:
+                                self.tray_icon.title = f"zero-copy-agent (Порт {self.port})"
+                            except Exception:
+                                pass
 
                 self.start_api_server()
                 if self.window is not None:
@@ -474,6 +528,12 @@ class ZeroCopyUnifiedApp:
                             break
                     except (OSError, ConnectionRefusedError):
                         time.sleep(0.08)
+
+                if ready and target_port != old_port and self.window is not None:
+                    try:
+                        self.window.load_url(f"http://{self.client_host}:{self.port}/")
+                    except Exception:
+                        pass
 
                 self._restarting = False
                 self._refresh_tray_menu()
@@ -654,6 +714,8 @@ def main():
         print("  --minimized         Запуск сразу в системном трее (без открытия окна)")
         print("  --auth <provider>   Запуск помощника авторизации (gemini, chatgpt, claude)")
         print("  --port <port>       Указать порт сервера (по умолчанию 8000)")
+        print("  --data-dir <dir>    Указать изолированную папку данных, логов и профиля браузера")
+        print("  --workspace <dir>   Синоним --data-dir")
         print("  --version           Показать версию")
         print("  --help, -h          Показать эту справку")
         sys.exit(0)
@@ -667,16 +729,33 @@ def main():
     force_cli = ("--cli" in sys.argv) or ("--headless" in sys.argv)
     start_hidden = ("--minimized" in sys.argv) or ("--tray-only" in sys.argv)
 
-    port = None
-    if "--port" in sys.argv:
-        try:
-            idx = sys.argv.index("--port")
-            port = int(sys.argv[idx + 1])
-        except (ValueError, IndexError):
-            pass
+    port = parse_cli_port(sys.argv[1:])
 
     app = ZeroCopyUnifiedApp(port=port, start_hidden=start_hidden)
     app.run(force_cli=force_cli)
+
+
+def parse_cli_port(argv=None):
+    """Parses --port <n> or --port=<n> from CLI arguments and validates range 1..65535."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    raw = None
+    for idx, token in enumerate(args):
+        if token == "--port" and idx + 1 < len(args):
+            raw = args[idx + 1]
+            break
+        if token.startswith("--port="):
+            raw = token.split("=", 1)[1]
+            break
+    if raw is None:
+        return None
+    try:
+        val = int(str(raw).strip())
+        if 1 <= val <= 65535:
+            return val
+    except (TypeError, ValueError):
+        pass
+    logging.warning(f"[CLI] Ignoring invalid --port value: {raw!r}")
+    return None
 
 
 if __name__ == "__main__":

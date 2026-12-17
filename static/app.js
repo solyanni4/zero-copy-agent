@@ -184,7 +184,10 @@ function switchView(viewId) {
   }
 
   if (viewId === 'orchestrator') requestAnimationFrame(drawConnections);
-  if (viewId === 'models') fetchAccountsAndModels();
+  if (viewId === 'models') {
+    fetchAccountsAndModels();
+    fetchHardwareAdvisor();
+  }
   if (viewId === 'solutions') { fetchRealHistory(); renderSolutionsTab(); }
   if (viewId === 'dlp') { fetchDlpLogs(); runDlpBench(); }
   if (viewId === 'ide') fetchIdeIntegrations();
@@ -194,6 +197,319 @@ function switchView(viewId) {
   } else {
     stopLogsPolling();
   }
+  if (viewId === 'web-sessions') {
+    fetchWebSessions();
+    startWebSessionsPolling();
+  } else {
+    stopWebSessionsPolling();
+  }
+}
+
+// ------------------------------------------------------------------------
+// Chrome Bridge Web Sessions Inspector
+// ------------------------------------------------------------------------
+let _wsPollTimer = null;
+const _wsExpanded = new Set();
+const _wsDetailCache = new Map();
+
+function startWebSessionsPolling() {
+  stopWebSessionsPolling();
+  _wsPollTimer = setInterval(fetchWebSessions, 4000);
+}
+
+function stopWebSessionsPolling() {
+  if (_wsPollTimer) {
+    clearInterval(_wsPollTimer);
+    _wsPollTimer = null;
+  }
+}
+
+async function toggleWebSessionsJsonl(enabled) {
+  try {
+    const res = await fetch('/api/web-sessions/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonl_enabled: Boolean(enabled) }),
+    });
+    if (res.ok) {
+      showToast(enabled ? 'Запись JSONL для Web Sessions включена' : 'Запись JSONL отключена', 'info');
+    }
+  } catch (e) {}
+}
+
+async function toggleWebSessionsFullLog(enabled) {
+  try {
+    const res = await fetch('/api/web-sessions/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ log_full_sessions: Boolean(enabled) }),
+    });
+    if (res.ok) {
+      showToast(
+        enabled ? 'Запись полных промптов и ответов включена' : 'Запись полных промптов и ответов отключена (только метаданные)',
+        enabled ? 'info' : 'warn'
+      );
+      fetchWebSessions();
+    }
+  } catch (e) {}
+}
+
+async function copyTextBlock(btn, encodedText) {
+  try {
+    await navigator.clipboard.writeText(decodeURIComponent(encodedText));
+    const prev = btn.textContent;
+    btn.textContent = 'Скопировано';
+    setTimeout(() => { btn.textContent = prev; }, 1200);
+  } catch (e) {}
+}
+
+function _buildWebSessionDetailHtml(s) {
+  const errHtml = s.error
+    ? `<div style="color:#b91c1c;background:#fee2e2;border:1px solid #fecaca;padding:6px 10px;border-radius:6px;font-size:12px;margin-bottom:8px;">Ошибка: ${escapeHtml(s.error)}</div>`
+    : '';
+  const chLabel = escapeHtml(s.channel || s.account || 'Chrome Bridge');
+  const fullCaptured = s.payload_captured !== false;
+  const promptBody = fullCaptured
+    ? (s.prompt_text || '')
+    : (s.prompt_text || '[Полный текст промпта не сохранён: тумблер «Записывать полные промпты и ответы сессий» был выключен на момент вызова]');
+  const respBody = fullCaptured
+    ? (s.response_text || '')
+    : (s.response_text || '[Полный текст ответа не сохранён: включите тумблер полного логирования выше для захвата тела следующих вызовов]');
+  return `<td colspan="7" style="background:#f1f5f9;border-top:1px solid #cbd5e1;padding:12px;color:#0f172a;">
+      ${errHtml}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px;">
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong style="font-size:12px;color:#0f172a;">Отправлено в ${chLabel} (${escapeHtml(s.prompt_chars)} симв.)</strong>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="copyTextBlock(this,'${encodeURIComponent(promptBody)}')">Копировать</button>
+          </div>
+          <pre data-ws-pane="prompt" style="max-height:260px;overflow:auto;margin:0;padding:10px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;font-family:var(--font-mono);font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;">${escapeHtml(promptBody)}</pre>
+        </div>
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+            <strong style="font-size:12px;color:#0f172a;">Получено от ${chLabel} (${escapeHtml(s.response_chars)} симв.${(s.tokens !== null && s.tokens !== undefined) ? ` · ${escapeHtml(s.tokens)} tok` : ''})</strong>
+            <button type="button" class="btn btn-ghost btn-sm" onclick="copyTextBlock(this,'${encodeURIComponent(respBody)}')">Копировать</button>
+          </div>
+          <pre data-ws-pane="response" style="max-height:260px;overflow:auto;margin:0;padding:10px;background:#0f172a;color:#e2e8f0;border:1px solid #334155;border-radius:6px;font-family:var(--font-mono);font-size:11.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;">${escapeHtml(respBody)}</pre>
+        </div>
+      </div>
+    </td>`;
+}
+
+async function renderWebSessionDetail(requestId, { forceFetch = false, savedScroll = null } = {}) {
+  const anchor = document.getElementById(`ws-row-${requestId}`);
+  if (!anchor) return;
+  let s = _wsDetailCache.get(requestId);
+  if (!s || forceFetch) {
+    try {
+      const res = await fetch(`/api/web-sessions/${encodeURIComponent(requestId)}`);
+      if (!res.ok) return;
+      const data = await res.json();
+      if (!data.session) return;
+      s = data.session;
+      _wsDetailCache.set(requestId, s);
+    } catch (e) {
+      if (!s) return;
+    }
+  }
+  if (!_wsExpanded.has(requestId)) return;
+  const currentAnchor = document.getElementById(`ws-row-${requestId}`);
+  if (!currentAnchor) return;
+  let tr = document.getElementById(`ws-detail-${requestId}`);
+  if (!tr) {
+    tr = document.createElement('tr');
+    tr.id = `ws-detail-${requestId}`;
+    currentAnchor.insertAdjacentElement('afterend', tr);
+  }
+  const prevP = tr.querySelector('pre[data-ws-pane="prompt"]');
+  const prevR = tr.querySelector('pre[data-ws-pane="response"]');
+  const scrollP = savedScroll ? savedScroll.p : (prevP ? prevP.scrollTop : 0);
+  const scrollR = savedScroll ? savedScroll.r : (prevR ? prevR.scrollTop : 0);
+
+  tr.innerHTML = _buildWebSessionDetailHtml(s);
+
+  const nextP = tr.querySelector('pre[data-ws-pane="prompt"]');
+  const nextR = tr.querySelector('pre[data-ws-pane="response"]');
+  if (nextP && scrollP) nextP.scrollTop = scrollP;
+  if (nextR && scrollR) nextR.scrollTop = scrollR;
+}
+
+async function toggleWebSessionDetail(requestId) {
+  const btn = document.querySelector(`#ws-row-${requestId} .ws-toggle-btn`);
+  if (_wsExpanded.has(requestId)) {
+    _wsExpanded.delete(requestId);
+    const row = document.getElementById(`ws-detail-${requestId}`);
+    if (row) row.remove();
+    if (btn) btn.textContent = 'Открыть';
+    return;
+  }
+  _wsExpanded.add(requestId);
+  if (btn) btn.textContent = 'Свернуть';
+  await renderWebSessionDetail(requestId, { forceFetch: true });
+}
+
+async function resetChannelCooldown(channel) {
+  try {
+    const res = await fetch('/api/web-sessions/cooldowns/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(channel ? { channel } : {}),
+    });
+    if (res.ok) {
+      showToast(channel ? `Кулдаун канала ${channel} сброшен` : 'Все кулдауны каналов сброшены', 'success');
+      fetchWebSessions();
+    }
+  } catch (e) {}
+}
+
+async function resetCircuitBreaker(channelKey) {
+  try {
+    const res = await fetch('/api/web-sessions/circuit-breaker/reset', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(channelKey ? { channel: channelKey } : {}),
+    });
+    if (res.ok) {
+      showToast(channelKey ? `Circuit Breaker для ${channelKey} сброшен` : 'Все Circuit Breaker сброшены', 'success');
+      fetchWebSessions();
+      if (typeof fetchAccounts === 'function') fetchAccounts();
+    }
+  } catch (e) {}
+}
+
+function renderWebChannelHealthBar(channelHealth) {
+  const bar = document.getElementById('ws-health-bar');
+  if (!bar) return;
+  const entries = Object.values(channelHealth || {});
+  if (!entries.length) {
+    bar.innerHTML = `<span style="font-size:12px;color:var(--text-muted);">Здоровье каналов и Circuit Breaker: пока нет телеметрии вызовов</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="resetCircuitBreaker('')">Сбросить все CB</button>`;
+    return;
+  }
+  const chips = entries.map(h => {
+    const key = escapeHtml(h.key || h.channel || '');
+    const score = h.health_score != null ? `${Math.round(Number(h.health_score))}%` : '—';
+    const cb = String(h.cb_state || 'CLOSED').toUpperCase();
+    const cbCls = cb === 'OPEN' ? 'rose' : (cb === 'HALF_OPEN' ? 'amber' : 'emerald');
+    const p50 = h.p50_ms != null ? ` · p50 ${Math.round(Number(h.p50_ms))}ms` : '';
+    const parse = h.parse_rate != null ? ` · парсинг ${Math.round(Number(h.parse_rate))}%` : '';
+    const resetBtn = cb !== 'CLOSED'
+      ? ` <button type="button" class="btn btn-ghost btn-sm" onclick="resetCircuitBreaker('${key}')">Сбросить CB</button>`
+      : '';
+    return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:3px 8px;border:1px solid var(--border-subtle);border-radius:8px;">
+      <span style="font-family:var(--font-mono);font-size:11.5px;font-weight:600;">${key}</span>
+      <span class="mini-badge ${Number(h.health_score) >= 70 ? 'emerald' : (Number(h.health_score) >= 40 ? 'amber' : 'rose')}">Health ${escapeHtml(score)}</span>
+      <span class="mini-badge ${cbCls}">CB: ${escapeHtml(cb)}</span>
+      <span style="font-size:11px;color:var(--text-muted);">${escapeHtml(p50 + parse)}</span>${resetBtn}
+    </div>`;
+  }).join('');
+  bar.innerHTML = `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;">${chips}</div>
+    <button type="button" class="btn btn-ghost btn-sm" onclick="resetCircuitBreaker('')">Сбросить все CB</button>`;
+}
+
+function renderRoutingDecisionsBar(decisions) {
+  const bar = document.getElementById('ws-routing-bar');
+  if (!bar) return;
+  const list = decisions || [];
+  if (!list.length) {
+    bar.innerHTML = '<span style="font-size:12px;color:var(--text-muted);">Pre-Tier 0 маршрутизация: ожидание первого запроса...</span>';
+    return;
+  }
+  bar.innerHTML = '<span style="font-size:11.5px;font-weight:600;color:var(--text-secondary);">Pre-Tier 0:</span>' + list.slice(0, 4).map(d => {
+    const stage = escapeHtml(d.decided_by || 'heuristic');
+    const tier = escapeHtml(d.target_tier ?? '—');
+    const reason = escapeHtml(d.reason || '');
+    return `<span class="mini-badge indigo" title="${reason}">${stage} → Tier ${tier}</span>`;
+  }).join('');
+}
+
+function renderWebCooldownsBar(cooldowns) {
+  const bar = document.getElementById('ws-cooldowns-bar');
+  if (!bar) return;
+  const entries = Object.values(cooldowns || {});
+  if (!entries.length) {
+    bar.innerHTML = `<span style="font-size:12px;color:var(--accent-emerald-dark);">Активных кулдаунов в quota_state.json нет</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="resetChannelCooldown('')">Сбросить все</button>`;
+    return;
+  }
+  bar.innerHTML = entries.map(c => {
+    const ch = escapeHtml(c.channel || '');
+    const mins = Math.max(1, Math.ceil((Number(c.remaining_sec) || 0) / 60));
+    const reason = escapeHtml(c.reason || 'rate_limit');
+    return `<div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+      <span class="mini-badge amber">${ch}: кулдаун ~${mins} мин</span>
+      <span style="font-size:11.5px;color:var(--text-muted);">${reason}</span>
+      <button type="button" class="btn btn-ghost btn-sm" onclick="resetChannelCooldown('${ch}')">Сбросить кулдаун</button>
+    </div>`;
+  }).join('');
+}
+
+async function fetchWebSessions() {
+  const tbody = document.getElementById('web-sessions-tbody');
+  if (!tbody) return;
+  try {
+    const accFilter = (document.getElementById('ws-filter-account')?.value || '').trim();
+    const contourFilter = (document.getElementById('ws-filter-contour')?.value || '').trim();
+    const roleFilter = (document.getElementById('ws-filter-role')?.value || '').trim();
+    const qs = new URLSearchParams({ limit: '50' });
+    if (accFilter) qs.set('account', accFilter);
+    if (contourFilter) qs.set('contour', contourFilter);
+    if (roleFilter) qs.set('role_tag', roleFilter);
+    const res = await fetch(`/api/web-sessions?${qs.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    renderWebCooldownsBar(data.channel_cooldowns);
+    renderWebChannelHealthBar(data.channel_health);
+    renderRoutingDecisionsBar(data.routing_decisions);
+    const chk = document.getElementById('ws-jsonl-toggle');
+    if (chk) chk.checked = Boolean(data.jsonl_enabled);
+    const fullChk = document.getElementById('ws-full-log-toggle');
+    if (fullChk) fullChk.checked = Boolean(data.log_full_sessions);
+    const rows = data.sessions || [];
+    if (!rows.length) {
+      tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:20px;">Пока нет вызовов моделей (Google / Local Contours).</td></tr>';
+      return;
+    }
+    const savedScrolls = new Map();
+    for (const reqId of _wsExpanded) {
+      const det = document.getElementById(`ws-detail-${reqId}`);
+      if (det) {
+        const p = det.querySelector('pre[data-ws-pane="prompt"]');
+        const r = det.querySelector('pre[data-ws-pane="response"]');
+        savedScrolls.set(reqId, { p: p ? p.scrollTop : 0, r: r ? r.scrollTop : 0 });
+      }
+    }
+    const statusById = new Map(rows.map(s => [s.request_id, s]));
+    tbody.innerHTML = rows.map(s => {
+      const ts = s.timestamp ? new Date(Number(s.timestamp) * 1000).toLocaleTimeString() : '—';
+      const stLow = String(s.status || '').toLowerCase();
+      const badgeCls = stLow === 'done' ? 'emerald' : (stLow === 'error' ? 'rose' : 'amber');
+      const contourLabel = escapeHtml(s.contour || s.channel || s.account || 'google:gemini-web');
+      const roleBadge = s.role_tag ? `<span class="mini-badge indigo">[${escapeHtml(s.role_tag)}]</span> ` : '';
+      const depBadge = s.deprecated ? ' <span class="mini-badge amber">deprecated</span>' : '';
+      const tierBadge = (s.tier !== null && s.tier !== undefined) ? `<span class="mini-badge">Tier ${escapeHtml(s.tier)}</span> ` : '';
+      const routeStageBadge = s.route_stage ? `<span class="mini-badge indigo" title="${escapeHtml(s.route_reason || '')}">${escapeHtml(s.route_stage)}</span> ` : '';
+      const tokPart = (s.tokens !== null && s.tokens !== undefined) ? ` · ${escapeHtml(s.tokens)}t` : '';
+      const modelClean = escapeHtml(s.model || '');
+      return `<tr id="ws-row-${escapeHtml(s.request_id)}" style="cursor:pointer;" onclick="toggleWebSessionDetail('${escapeHtml(s.request_id)}')">
+        <td style="font-family:var(--font-mono);font-size:11.5px;">${escapeHtml(ts)}</td>
+        <td><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">${roleBadge}<span style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-primary);">${modelClean}</span><span style="color:var(--text-muted);">·</span><span class="mini-badge">${contourLabel}</span>${depBadge}</div></td>
+        <td>${routeStageBadge}${tierBadge}<span class="model-chip">${escapeHtml(s.stage || 'bridge')}</span>${(s.extracted_files && s.extracted_files.length) ? `<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(s.extracted_files.join(', '))}</div>` : ''}</td>
+        <td style="font-family:var(--font-mono);font-size:11.5px;">${escapeHtml(s.prompt_chars)} → ${escapeHtml(s.response_chars)}${tokPart}</td>
+        <td style="font-family:var(--font-mono);">${escapeHtml(s.duration_ms)} ms</td>
+        <td><span class="mini-badge ${badgeCls}">${escapeHtml(s.status)}</span></td>
+        <td style="text-align:right;"><button type="button" class="btn btn-ghost btn-sm ws-toggle-btn">${_wsExpanded.has(s.request_id) ? 'Свернуть' : 'Открыть'}</button></td>
+      </tr>`;
+    }).join('');
+    for (const reqId of Array.from(_wsExpanded)) {
+      if (document.getElementById(`ws-row-${reqId}`)) {
+        const meta = statusById.get(reqId);
+        const cached = _wsDetailCache.get(reqId);
+        const needFetch = !cached || (meta && (meta.status === 'started' || cached.status === 'started' || cached.response_chars !== meta.response_chars));
+        await renderWebSessionDetail(reqId, { forceFetch: needFetch, savedScroll: savedScrolls.get(reqId) || null });
+      }
+    }
+  } catch (e) {}
 }
 
 async function minimizeAppWindow() {
@@ -224,20 +540,42 @@ async function updateBackendPolicy(patch) {
 }
 
 function applyModeButtonsUI(mode) {
+  const norm = (mode === 'cascade') ? 'full_zca' : (mode || 'auto');
   document.querySelectorAll('.mode-btn').forEach(btn => {
-    btn.classList.toggle('active', btn.dataset.mode === mode);
+    btn.classList.toggle('active', btn.dataset.mode === norm);
   });
+  const label = norm === 'auto' ? 'AUTO' : (norm === 'full_zca' ? 'FULL ZCA' : 'MANUAL');
   const badge = document.getElementById('inspector-mode-badge');
-  if (badge) badge.textContent = mode === 'auto' ? 'AUTO' : mode === 'cascade' ? 'CASCADE' : 'MANUAL';
+  if (badge) badge.textContent = label;
   const rBadge = document.getElementById('router-mode-badge');
-  if (rBadge) rBadge.textContent = mode === 'auto' ? 'AUTO' : mode === 'cascade' ? 'CASCADE' : 'MANUAL';
+  if (rBadge) rBadge.textContent = label;
+  const sel = document.getElementById('setting-orch-mode');
+  if (sel) sel.value = norm;
+  const desc = document.getElementById('orch-mode-desc');
+  if (desc) {
+    if (norm === 'auto') {
+      desc.textContent = 'Авто (Гибрид): ZCA собирает основу, модули и проверки; тонкую полировку передаёт в IDE через polish_hints.';
+    } else if (norm === 'full_zca') {
+      desc.textContent = 'Только ZCA: весь цикл от декомпозиции и генерации до ревью и исправлений выполняется внутри каскада ZCA.';
+    } else {
+      desc.textContent = 'Ручной режим: используется собственный порядок моделей из конструктора цепочек и переопределения ролей.';
+    }
+  }
 }
 
 async function setMode(mode) {
-  state.mode = mode;
-  applyModeButtonsUI(mode);
+  const norm = (mode === 'cascade') ? 'full_zca' : (mode || 'auto');
+  state.mode = norm;
+  applyModeButtonsUI(norm);
   syncWorkflowCanvas();
-  await updateBackendPolicy({ mode });
+  await updateBackendPolicy({ mode: norm });
+  try {
+    await fetch('/v1/ui/orchestration-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: norm }),
+    });
+  } catch (e) {}
 }
 
 async function onGlobalModelChange() {
@@ -894,10 +1232,59 @@ function handlePromptSubmit(e) {
   startRealExecution(text);
 }
 
-function stopExecution() {
+function syncStopButtonState(backendBusy = null) {
+  const stopBtn = document.getElementById('btn-stop-req');
+  if (!stopBtn) return;
+  const live = state.liveActivity || {};
+  const liveActive = Boolean(
+    (live.active_count && Number(live.active_count) > 0) ||
+    (live.status && live.status !== 'IDLE')
+  );
+  const jobsActive = Boolean(state.activeJobs && Number(state.activeJobs) > 0);
+  const busy = Boolean(state.isRunning || liveActive || jobsActive || backendBusy === true);
+  stopBtn.disabled = !busy;
+  stopBtn.classList.toggle('active', busy);
+}
+
+async function clearIdeFallbackNotice() {
+  const banner = document.getElementById('ide-fallback-banner');
+  if (banner) banner.classList.add('hidden');
+  try {
+    await fetch('/v1/ui/fallback-notice/clear', { method: 'POST' });
+  } catch (e) {}
+}
+
+function renderIdeFallbackNotice(notice) {
+  const banner = document.getElementById('ide-fallback-banner');
+  const txt = document.getElementById('ide-fallback-banner-text');
+  if (!banner || !txt) return;
+  if (notice && notice.active) {
+    txt.textContent = `Конвейер ZCA исчерпал доступные каналы (${notice.reason || 'сбой/кулдаун'}) — дальнейшая генерация передана агенту IDE.`;
+    banner.classList.remove('hidden');
+  } else {
+    banner.classList.add('hidden');
+  }
+}
+
+async function stopExecution() {
   if (state.abortController) {
     try { state.abortController.abort(); } catch (e) {}
   }
+  try {
+    const res = await fetch('/v1/ui/stop', { method: 'POST' });
+    if (res.ok) {
+      const data = await res.json();
+      const total = Number(data.cancelled_pipelines || 0) + Number(data.cancelled_cascades || 0) + Number(data.stopped_requests || 0);
+      showToast(total > 0 ? `Выполнение остановлено (задач/запросов: ${total})` : 'Команда остановки отправлена', 'warn');
+    }
+  } catch (e) {}
+  state.activeJobs = 0;
+  if (state.liveActivity) {
+    state.liveActivity.active_count = 0;
+    state.liveActivity.status = 'IDLE';
+  }
+  syncStopButtonState(false);
+  fetchSystemStatus();
 }
 
 function renderTraces() {
@@ -1199,6 +1586,7 @@ function renderLiveActivityIndicator(live) {
     pill.title = `${live.status} · Источник: ${live.source || 'API'} → ${target}`;
   }
   syncWorkflowCanvas();
+  syncStopButtonState();
 }
 
 let _expandedActivityErrors = new Set();
@@ -1262,21 +1650,32 @@ function renderFullLogsTable() {
 }
 
 async function clearActivityFeed() {
+  const btn = document.getElementById('btn-clear-activity-feed');
+  if (btn) btn.disabled = true;
   try {
-    await fetch('/v1/ui/activity/clear', { method: 'POST' });
+    const res = await fetch('/v1/ui/activity/clear', { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     state.activityEvents = [];
     state.liveActivity = { status: 'IDLE' };
     renderLiveActivityIndicator(state.liveActivity);
     renderLiveConsole();
     renderFullLogsTable();
     renderMiniCharts();
-  } catch (e) {}
+    const countBadge = document.getElementById('nav-logs-count');
+    if (countBadge) countBadge.textContent = '0';
+    showToast('Журнал активности очищен', 'info');
+  } catch (e) {
+    showToast('Ошибка очистки журнала активности', 'err');
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 let _logsPollTimer = null;
 let _logsFilter = 'all'; // 'all' | 'zca_server' | 'local_llm' | 'error'
 let _logsMode = 'terminal'; // 'terminal' | 'table'
 let _realtimeLogsCache = [];
+let _logsRequestGen = 0;
 
 function switchLogsMode(mode) {
   _logsMode = mode === 'table' ? 'table' : 'terminal';
@@ -1328,10 +1727,12 @@ function stopLogsPolling() {
 async function fetchRealtimeLogs() {
   const source = (_logsFilter === 'zca_server' || _logsFilter === 'local_llm') ? _logsFilter : 'all';
   const level = _logsFilter === 'error' ? 'error' : 'all';
+  const reqGen = ++_logsRequestGen;
   try {
     const res = await fetch(`/api/logs?source=${encodeURIComponent(source)}&level=${encodeURIComponent(level)}&limit=300`);
     if (!res.ok) return;
     const data = await res.json();
+    if (reqGen !== _logsRequestGen) return;
     _realtimeLogsCache = Array.isArray(data.logs) ? data.logs : [];
     renderLogsStatusBar(data);
     renderRealtimeLogsConsole(_realtimeLogsCache);
@@ -1342,6 +1743,7 @@ function renderLogsStatusBar(data) {
   const zcaEl = document.getElementById('logs-zca-status');
   const olEl = document.getElementById('logs-ollama-status');
   const vramEl = document.getElementById('logs-ollama-vram');
+  const hintEl = document.getElementById('logs-storage-hint');
   if (zcaEl) {
     const ok = data?.zca_server_status === 'online';
     zcaEl.textContent = ok ? `ZCA: Online${data.version ? ' v' + data.version : ''}` : 'ZCA: Offline';
@@ -1362,6 +1764,12 @@ function renderLogsStatusBar(data) {
       const inst = Array.isArray(ol.installed_models) ? ol.installed_models.length : 0;
       vramEl.textContent = inst ? `Готов (моделей: ${inst}, VRAM свободна)` : 'Онлайн (нет моделей в VRAM)';
     }
+  }
+  if (hintEl && data) {
+    const total = data.total_stored ?? _realtimeLogsCache.length;
+    hintEl.textContent = data.persisted
+      ? `Сохранено на диске · записей: ${total}`
+      : `В памяти · записей: ${total}`;
   }
 }
 
@@ -1411,13 +1819,35 @@ function exportRealtimeLogs() {
 
 async function clearRealtimeLogs() {
   const source = (_logsFilter === 'zca_server' || _logsFilter === 'local_llm') ? _logsFilter : 'all';
+  const btn = document.getElementById('btn-clear-realtime-logs');
+  const origLabel = btn ? btn.textContent : 'Очистить';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Очистка...';
+  }
+  _logsRequestGen += 1;
   try {
-    await fetch(`/api/logs/clear?source=${encodeURIComponent(source)}`, { method: 'POST' });
+    const res = await fetch(`/api/logs/clear?source=${encodeURIComponent(source)}`, { method: 'POST' });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    const removed = Number(data?.removed ?? 0);
+    const remaining = Number(data?.remaining ?? 0);
     _realtimeLogsCache = [];
     renderRealtimeLogsConsole([]);
-    showToast('Буфер логов очищен', 'info');
+    const hintEl = document.getElementById('logs-storage-hint');
+    if (hintEl) {
+      hintEl.textContent = data?.cleared_disk
+        ? `Сохранено на диске · записей: ${remaining}`
+        : `В памяти · записей: ${remaining}`;
+    }
+    showToast(removed > 0 ? `Логи очищены (удалено ${removed})` : 'Логи уже пусты', 'info');
   } catch (e) {
     showToast('Ошибка очистки логов', 'err');
+  } finally {
+    if (btn) {
+      btn.textContent = origLabel || 'Очистить';
+      btn.disabled = false;
+    }
   }
 }
 
@@ -1603,6 +2033,15 @@ async function fetchSystemStatus() {
       if (typeof data.auto_launch_ollama === 'boolean') {
         applyOllamaAutolaunchUI(data.auto_launch_ollama);
       }
+      if (typeof data.local_llm_enabled === 'boolean') {
+        applyLocalLlmUI(data.local_llm_enabled, data.local_llm_status);
+      }
+      if (typeof data.antigravity_enabled === 'boolean') {
+        applyAntigravityUI(data.antigravity_enabled, data.antigravity_status, data.ide_auto_connect_policy);
+      }
+      if (data.logging && typeof data.logging.enabled === 'boolean') {
+        applyLoggingSettingsUI(data.logging.enabled, data.logging.level);
+      }
       if (data.port) {
         applyGatewayPortUI(Number(data.port));
       }
@@ -1623,9 +2062,13 @@ async function fetchSystemStatus() {
       syncWorkflowCanvas();
     }
 
+    state.activeJobs = Number(data.active_jobs || 0);
+    renderIdeFallbackNotice(data.ide_fallback_notice || null);
     if (data.activity) {
       state.liveActivity = data.activity;
       renderLiveActivityIndicator(data.activity);
+    } else {
+      syncStopButtonState();
     }
     if (data.quotas) {
       const prevHidden = JSON.stringify(state.quotas?.hidden_zero_quota_models || []);
@@ -1784,6 +2227,278 @@ function applyGatewayPortUI(port) {
       },
     }, null, 2);
   }
+  const epSummary = document.getElementById('setting-endpoints-summary');
+  if (epSummary) {
+    epSummary.textContent = `API: http://${hostPort}/v1 · MCP: http://${hostPort}/mcp · SSE: http://${hostPort}/sse · Docs: http://${hostPort}/docs`;
+  }
+}
+
+function applyLocalLlmUI(enabled, statusLabel) {
+  if (typeof enabled === 'boolean') {
+    state.localLlmEnabled = enabled;
+    const cb1 = document.getElementById('toggle-local-llm-enabled');
+    if (cb1) cb1.checked = enabled;
+    const cb2 = document.getElementById('setting-local-llm-enabled');
+    if (cb2) cb2.checked = enabled;
+  }
+  const badge = document.getElementById('local-llm-user-status');
+  if (badge) {
+    if (state.localLlmEnabled === false || statusLabel === 'disabled_by_user') {
+      badge.textContent = 'Отключена пользователем';
+      badge.className = 'mini-badge slate';
+    } else if (statusLabel === 'online') {
+      badge.textContent = 'Ollama: онлайн';
+      badge.className = 'mini-badge emerald';
+    } else if (statusLabel === 'not_installed') {
+      badge.textContent = 'Ollama не установлена';
+      badge.className = 'mini-badge amber';
+    } else {
+      badge.textContent = 'Ollama: офлайн';
+      badge.className = 'mini-badge slate';
+    }
+  }
+}
+
+function applyLoggingSettingsUI(enabled, level) {
+  const cb = document.getElementById('setting-logging-enabled');
+  if (cb && typeof enabled === 'boolean') cb.checked = enabled;
+  const sel = document.getElementById('setting-logging-level');
+  if (sel && level) sel.value = String(level).toUpperCase();
+}
+
+async function loadPersistedSettings() {
+  try {
+    const res = await fetch('/v1/ui/settings');
+    if (!res.ok) return;
+    const d = await res.json();
+    const activePort = Number(d.active_port || d.server_port || 8000);
+    const configuredPort = Number(d.server_port || activePort);
+    applyGatewayPortUI(activePort);
+    const portInput = document.getElementById('setting-server-port');
+    if (portInput && document.activeElement !== portInput) {
+      portInput.value = String(configuredPort);
+    }
+    const notice = document.getElementById('setting-port-notice');
+    if (notice) {
+      const notes = [];
+      if (d.restart_required) {
+        notes.push(`Сохранён порт ${configuredPort} (сейчас активен ${activePort}) — требуется перезапуск.`);
+      }
+      if (Array.isArray(d.port_warnings)) {
+        notes.push(...d.port_warnings);
+      }
+      if (notes.length > 0) {
+        notice.textContent = notes.join(' ');
+        notice.classList.remove('hidden');
+      } else {
+        notice.textContent = '';
+        notice.classList.add('hidden');
+      }
+    }
+    applyLocalLlmUI(Boolean(d.local_llm_enabled), d.local_llm_enabled ? undefined : 'disabled_by_user');
+    if (typeof d.antigravity_enabled === 'boolean') {
+      applyAntigravityUI(d.antigravity_enabled, d.antigravity_status, d.ide_auto_connect_policy);
+    }
+    applyOllamaAutolaunchUI(Boolean(d.auto_launch_ollama));
+    applyLoggingSettingsUI(Boolean(d.logging_enabled), d.logging_level || 'INFO');
+    const jsonlCb = document.getElementById('ws-jsonl-toggle');
+    if (jsonlCb && typeof d.web_sessions_jsonl_enabled === 'boolean') {
+      jsonlCb.checked = d.web_sessions_jsonl_enabled;
+    }
+  } catch (e) {}
+}
+
+async function saveServerPort(andRestart) {
+  const portInput = document.getElementById('setting-server-port');
+  const notice = document.getElementById('setting-port-notice');
+  const rawVal = portInput ? Number(portInput.value) : 8000;
+  if (!Number.isInteger(rawVal) || rawVal < 1 || rawVal > 65535) {
+    showToast('Порт должен быть целым числом от 1 до 65535', 'err');
+    return;
+  }
+  try {
+    const res = await fetch('/v1/ui/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ server_port: rawVal }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) {
+      throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    }
+    const notes = [];
+    if (Array.isArray(d.warnings) && d.warnings.length) notes.push(...d.warnings);
+    if (d.restart_required && !andRestart) {
+      notes.push(`Порт ${d.server_port} сохранён. Перезапустите приложение, чтобы применить его (сейчас активен ${d.active_port}).`);
+    }
+    if (notice) {
+      notice.textContent = notes.join(' ');
+      notice.classList.toggle('hidden', notes.length === 0);
+    }
+    if (andRestart) {
+      const rRes = await fetch('/v1/app/restart', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ port: d.server_port }),
+      });
+      const rData = await rRes.json();
+      if (rData.manual_restart) {
+        showToast(rData.message || `Порт ${d.server_port} сохранён — перезапустите процесс`, 'info');
+      } else {
+        showToast(rData.message || `Перезапуск на порту ${d.server_port}...`, 'success');
+        setTimeout(() => {
+          window.location.href = `http://127.0.0.1:${d.server_port}/`;
+        }, 2500);
+      }
+    } else {
+      showToast(`Порт ${d.server_port} сохранён`, 'success');
+    }
+  } catch (err) {
+    showToast('Ошибка сохранения порта: ' + err.message, 'err');
+  }
+}
+
+async function toggleLocalLlmEnabled(enabled) {
+  const targetState = Boolean(enabled);
+  try {
+    const res = await fetch('/v1/ui/local-llm/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: targetState }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    applyLocalLlmUI(Boolean(d.local_llm_enabled), d.local_llm_status);
+    showToast(`Локальная LLM (Ollama): ${d.local_llm_enabled ? 'включена' : 'отключена пользователем'}`, 'success');
+    fetchSystemStatus();
+  } catch (err) {
+    applyLocalLlmUI(!targetState);
+    showToast('Ошибка переключения локальной LLM: ' + err.message, 'err');
+  }
+}
+
+function applyAntigravityUI(enabled, statusLabel, policy) {
+  if (typeof enabled === 'boolean') {
+    state.antigravityEnabled = enabled;
+    const cb1 = document.getElementById('toggle-antigravity-enabled');
+    if (cb1) cb1.checked = enabled;
+    const cb2 = document.getElementById('setting-antigravity-enabled');
+    if (cb2) cb2.checked = enabled;
+  }
+  const badge = document.getElementById('antigravity-status-badge');
+  if (badge) {
+    if (state.antigravityEnabled === false || statusLabel === 'disabled_by_user') {
+      badge.textContent = 'Отключено пользователем';
+      badge.className = 'mini-badge slate';
+    } else {
+      badge.textContent = 'ВКЛ';
+      badge.className = 'mini-badge emerald';
+    }
+  }
+  const polSel = document.getElementById('ide-auto-connect-policy');
+  if (polSel && policy && document.activeElement !== polSel) {
+    polSel.value = policy;
+  }
+}
+
+async function toggleAntigravityEnabled(enabled) {
+  const targetState = Boolean(enabled);
+  try {
+    const res = await fetch('/v1/ui/antigravity/toggle', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: targetState }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    applyAntigravityUI(Boolean(d.antigravity_enabled), d.antigravity_status, d.auto_connect_policy);
+    showToast(`Подключение к Antigravity: ${d.antigravity_enabled ? 'включено' : 'отключено пользователем'}`, 'success');
+    fetchSystemStatus();
+    refreshIdeDiscovery();
+    fetchIdeIntegrations();
+  } catch (err) {
+    applyAntigravityUI(!targetState);
+    showToast('Ошибка переключения Antigravity: ' + err.message, 'err');
+  }
+}
+
+async function saveIdeAutoConnectPolicy(policy) {
+  try {
+    const res = await fetch('/v1/ui/ide-settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ auto_connect_policy: policy }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    applyAntigravityUI(Boolean(d.antigravity_enabled), d.antigravity_status, d.auto_connect_policy);
+    showToast(`Политика автоподключения IDE: ${d.auto_connect_policy}`, 'success');
+    refreshIdeDiscovery();
+  } catch (err) {
+    showToast('Ошибка сохранения политики IDE: ' + err.message, 'err');
+  }
+}
+
+async function refreshIdeDiscovery() {
+  const summaryEl = document.getElementById('ide-discovery-summary');
+  try {
+    const res = await fetch('/v1/ui/ide-discovery');
+    if (!res.ok) return;
+    const d = await res.json();
+    applyAntigravityUI(Boolean(d.antigravity_enabled), d.antigravity_enabled ? 'enabled' : 'disabled_by_user', d.policy);
+    if (summaryEl) {
+      const ides = Array.isArray(d.ides) ? d.ides : [];
+      const installed = ides.filter(x => x.installed).map(x => x.id);
+      const active = Array.isArray(d.active_ides) ? d.active_ides : [];
+      const agItem = ides.find(x => x.id === 'antigravity');
+      const agText = agItem ? `Antigravity: ${agItem.status}` : 'Antigravity: —';
+      summaryEl.textContent = `${agText} · Найдены: ${installed.length ? installed.join(', ') : 'нет'} · Активны: ${active.length ? active.join(', ') : 'нет'}`;
+    }
+  } catch (e) {}
+}
+
+async function installOllamaService() {
+  const btn = document.getElementById('btn-install-ollama-service');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Установка Ollama...';
+  }
+  try {
+    const res = await fetch('/v1/ui/local-llm/install', { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) {
+      throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    }
+    showToast(d.message || 'Ollama установлена', 'success');
+    fetchSystemStatus();
+  } catch (err) {
+    showToast('Установка Ollama: ' + err.message, 'err');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Установить Ollama';
+    }
+  }
+}
+
+async function saveLoggingSettings() {
+  const cb = document.getElementById('setting-logging-enabled');
+  const sel = document.getElementById('setting-logging-level');
+  const enabled = cb ? Boolean(cb.checked) : true;
+  const level = sel ? sel.value : 'INFO';
+  try {
+    const res = await fetch('/v1/ui/settings', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ logging_enabled: enabled, logging_level: level }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    applyLoggingSettingsUI(Boolean(d.logging_enabled), d.logging_level);
+    showToast(`Логирование: ${d.logging_enabled ? 'включено (' + d.logging_level + ')' : 'выключено'}`, 'success');
+  } catch (err) {
+    showToast('Ошибка сохранения настроек логирования: ' + err.message, 'err');
+  }
 }
 
 function copyGatewayUrl(suffix) {
@@ -1827,6 +2542,455 @@ async function fetchAccountsAndModels() {
     updateChannelsSummary();
     syncConnectedModels();
   } catch (e) {}
+}
+
+let _hwPullTimer = null;
+let _hwActivePullJobId = null;
+let _hwPullAbortCtrl = null;
+
+function _resetPullUI(detailText) {
+  const btn = document.getElementById('btn-hw-pull-pair');
+  const cancelBtn = document.getElementById('btn-hw-pull-cancel');
+  const wrap = document.getElementById('hw-pull-progress-wrap');
+  const bar = document.getElementById('hw-pull-progress-bar');
+  const st = document.getElementById('hw-advisor-pull-status');
+  if (_hwPullTimer) {
+    clearInterval(_hwPullTimer);
+    _hwPullTimer = null;
+  }
+  if (_hwPullAbortCtrl) {
+    try { _hwPullAbortCtrl.abort(); } catch (e) {}
+    _hwPullAbortCtrl = null;
+  }
+  _hwActivePullJobId = null;
+  if (btn) btn.disabled = false;
+  if (cancelBtn) cancelBtn.classList.add('hidden');
+  if (bar && !detailText) bar.style.width = '0%';
+  if (st && detailText) st.textContent = detailText;
+  if (wrap && !detailText) wrap.classList.add('hidden');
+}
+
+async function fetchHardwareAdvisor(scanOllama = false) {
+  try {
+    const qs = scanOllama ? '?scan_ollama=true' : '';
+    const res = await fetch(`/v1/ui/hardware-advisor${qs}`);
+    if (!res.ok) return;
+    const d = await res.json();
+    const adv = d.advisor;
+    if (!adv) return;
+    const specsEl = document.getElementById('hw-advisor-specs');
+    const pairEl = document.getElementById('hw-advisor-pair');
+    const btnEl = document.getElementById('btn-hw-pull-pair');
+    const selEl = document.getElementById('hw-preset-select');
+    const dlEl = document.getElementById('installed-ollama-datalist');
+
+    if (specsEl) {
+      specsEl.textContent = `${adv.gpu_name} (${adv.vram_gb} GB VRAM · ${adv.total_ram_gb} GB RAM)`;
+    }
+    if (pairEl && adv.recommended) {
+      pairEl.textContent = `${adv.recommended.coder}${adv.recommended.analyst && adv.recommended.analyst !== adv.recommended.coder ? ' + ' + adv.recommended.analyst : ''}`;
+      pairEl.title = adv.recommended.note || '';
+    }
+    if (selEl && Array.isArray(adv.presets)) {
+      const prevVal = selEl.value;
+      selEl.innerHTML = adv.presets.map(p => {
+        const recMark = p.recommended ? ' ★ Рекомендовано' : '';
+        const instMark = p.installed ? ' ✓' : '';
+        const fitMark = p.fits_hardware ? '' : ' [тяжело для текущего VRAM]';
+        return `<option value="${escapeHtml(p.id)}" title="${escapeHtml(p.note || '')}">${escapeHtml(p.label)} (${escapeHtml(p.vram_req)}, ~${escapeHtml(p.disk_gb)} ГБ)${recMark}${instMark}${fitMark}</option>`;
+      }).join('');
+      if (prevVal && adv.presets.some(p => p.id === prevVal)) {
+        selEl.value = prevVal;
+      } else {
+        const recPreset = adv.presets.find(p => p.recommended);
+        if (recPreset) selEl.value = recPreset.id;
+      }
+    }
+    if (dlEl && Array.isArray(adv.installed_models)) {
+      dlEl.innerHTML = adv.installed_models.map(m => `<option value="${escapeHtml(m)}"></option>`).join('');
+    }
+    if (btnEl && !_hwActivePullJobId) {
+      const bothReady = Boolean(adv.coder_installed && adv.analyst_installed);
+      btnEl.textContent = bothReady ? 'Установлено ✓ (переустановить)' : 'Установить выбранное';
+    }
+  } catch (e) {}
+}
+
+async function pullRecommendedPair(overrideModels = null) {
+  const btn = document.getElementById('btn-hw-pull-pair');
+  const cancelBtn = document.getElementById('btn-hw-pull-cancel');
+  const wrap = document.getElementById('hw-pull-progress-wrap');
+  const bar = document.getElementById('hw-pull-progress-bar');
+  const st = document.getElementById('hw-advisor-pull-status');
+  const selEl = document.getElementById('hw-preset-select');
+  const presetId = selEl ? selEl.value : '';
+
+  if (btn) btn.disabled = true;
+  if (wrap) wrap.classList.remove('hidden');
+  if (bar) bar.style.width = '0%';
+  if (st) st.textContent = 'Запуск Ollama и подготовка скачивания...';
+  _hwPullAbortCtrl = new AbortController();
+
+  const payload = Array.isArray(overrideModels) && overrideModels.length
+    ? { models: overrideModels }
+    : (presetId ? { preset_id: presetId } : {});
+
+  try {
+    const res = await fetch('/v1/ui/hardware-advisor/pull', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+      signal: _hwPullAbortCtrl.signal,
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok || !d.job_id) {
+      if (d && d.install_required) {
+        const instBtn = document.getElementById('btn-install-ollama-service');
+        if (instBtn) instBtn.classList.add('btn-primary');
+      }
+      throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    }
+    _hwActivePullJobId = d.job_id;
+    if (cancelBtn) cancelBtn.classList.remove('hidden');
+    if (_hwPullTimer) clearInterval(_hwPullTimer);
+    _hwPullTimer = setInterval(async () => {
+      if (!_hwActivePullJobId) return;
+      try {
+        const pr = await fetch(`/v1/ui/hardware-advisor/pull/${encodeURIComponent(_hwActivePullJobId)}`, {
+          signal: _hwPullAbortCtrl ? _hwPullAbortCtrl.signal : undefined,
+        });
+        if (!pr.ok) return;
+        const pj = await pr.json();
+        const pctVal = Math.max(0, Math.min(100, Number(pj.percent_float || pj.percent || 0)));
+        if (bar) bar.style.width = `${pctVal}%`;
+        if (st) st.textContent = pj.detail || `${pj.current_model} (${pctVal.toFixed(1)}%)`;
+        if (pj.done) {
+          const finalMsg = pj.status === 'done'
+            ? (pj.detail || 'Локальные модели установлены')
+            : (pj.status === 'cancelled' ? 'Скачивание отменено пользователем' : (pj.error || 'Ошибка установки'));
+          const toastKind = pj.status === 'done' ? 'success' : (pj.status === 'cancelled' ? 'info' : 'err');
+          _resetPullUI(finalMsg);
+          showToast(finalMsg, toastKind);
+          fetchHardwareAdvisor(true);
+          fetchAccountsAndModels();
+        }
+      } catch (e) {}
+    }, 800);
+  } catch (e) {
+    if (e && e.name === 'AbortError') return;
+    _resetPullUI('Ошибка: ' + e.message);
+    showToast('Ошибка скачивания: ' + e.message, 'err');
+  }
+}
+
+async function cancelHardwarePull() {
+  const jobId = _hwActivePullJobId;
+  if (_hwPullTimer) {
+    clearInterval(_hwPullTimer);
+    _hwPullTimer = null;
+  }
+  if (_hwPullAbortCtrl) {
+    try { _hwPullAbortCtrl.abort(); } catch (e) {}
+    _hwPullAbortCtrl = null;
+  }
+  if (jobId) {
+    try {
+      await fetch(`/v1/ui/hardware-advisor/pull/${encodeURIComponent(jobId)}/cancel`, { method: 'POST' });
+    } catch (e) {}
+  }
+  _resetPullUI('Скачивание отменено пользователем');
+  showToast('Скачивание локальной модели отменено', 'info');
+}
+
+async function scanLocalOllamaModels() {
+  showModelsLog('Сканирование локальных моделей Ollama (GET /api/tags)...');
+  try {
+    const res = await fetch('/v1/ui/local-models/scan?autostart=true');
+    const d = await res.json();
+    if (!res.ok || !d.ok) {
+      throw new Error(d.error || 'Ollama не отвечает на :11434');
+    }
+    const list = d.models || [];
+    const dlEl = document.getElementById('installed-ollama-datalist');
+    if (dlEl) {
+      dlEl.innerHTML = list.map(m => `<option value="${escapeHtml(m.name)}"></option>`).join('');
+    }
+    const tagInput = document.getElementById('manual-local-model-tag');
+    if (tagInput && !tagInput.value && list.length) {
+      tagInput.value = list[0].name;
+    }
+    const names = list.map(m => `${m.name} (${m.size_gb} ГБ)`).join(', ');
+    showModelsLog(list.length ? `Найдено моделей Ollama (${list.length}): ${names}` : 'Ollama онлайн, установленных моделей пока нет.');
+    showToast(`Найдено локальных моделей: ${list.length}`, list.length ? 'success' : 'info');
+    fetchHardwareAdvisor(true);
+    fetchAccountsAndModels();
+  } catch (e) {
+    showModelsLog('Ошибка сканирования Ollama: ' + e.message);
+    showToast('Ошибка сканирования Ollama: ' + e.message, 'err');
+  }
+}
+
+async function pullManualLocalModel() {
+  const tagInput = document.getElementById('manual-local-model-tag');
+  const tag = (tagInput?.value || '').trim();
+  if (!tag) {
+    showToast('Введите тег модели Ollama для скачивания (например, qwen2.5-coder:7b)', 'warn');
+    return;
+  }
+  await pullRecommendedPair([tag]);
+}
+
+let _orchModeState = {
+  mode: 'auto',
+  manual_chain: [
+    { contour: 'google:gemini-web', model: 'gemini-4-neon', enabled: true },
+    { contour: 'google:gemini-web', model: 'gemini-4-hydrogen', enabled: true },
+    { contour: 'local:ollama', model: 'ollama/qwen2.5-coder:14b', enabled: true },
+  ],
+  role_overrides: {},
+  on_step_failure: 'next',
+  active_preset: null,
+  presets: {},
+  max_ide_reworks: 2,
+};
+
+function renderManualChainEditor() {
+  const container = document.getElementById('manual-chain-steps');
+  if (container) {
+    const steps = Array.isArray(_orchModeState.manual_chain) ? _orchModeState.manual_chain : [];
+    if (steps.length === 0) {
+      container.innerHTML = '<div class="field-hint">Цепочка пуста — нажмите «+ Добавить шаг».</div>';
+    } else {
+      container.innerHTML = steps.map((s, idx) => `
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <span class="mini-badge slate" style="min-width:26px;text-align:center;">${idx + 1}</span>
+          <input type="checkbox" ${s.enabled !== false ? 'checked' : ''} onchange="_orchModeState.manual_chain[${idx}].enabled = this.checked" title="Включить шаг" />
+          <select class="field-input" style="width:170px;height:28px;font-size:12px;padding:2px 6px;" onchange="_orchModeState.manual_chain[${idx}].contour = this.value">
+            <option value="google:gemini-web" ${s.contour === 'google:gemini-web' ? 'selected' : ''}>google:gemini-web</option>
+            <option value="google:aistudio" ${s.contour === 'google:aistudio' ? 'selected' : ''}>google:aistudio</option>
+            <option value="local:ollama" ${s.contour === 'local:ollama' ? 'selected' : ''}>local:ollama</option>
+            <option value="google:api" ${s.contour === 'google:api' ? 'selected' : ''}>google:api</option>
+          </select>
+          <input type="text" class="field-input" style="flex:1;min-width:190px;height:28px;font-size:12px;font-family:var(--font-mono);" value="${escapeHtml(s.model || '')}" oninput="_orchModeState.manual_chain[${idx}].model = this.value" placeholder="gemini-4-neon или ollama/qwen2.5-coder:14b" />
+          <button type="button" class="btn btn-ghost btn-sm" onclick="moveManualChainStep(${idx}, -1)" ${idx === 0 ? 'disabled' : ''}>↑</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="moveManualChainStep(${idx}, 1)" ${idx === steps.length - 1 ? 'disabled' : ''}>↓</button>
+          <button type="button" class="btn btn-ghost btn-sm" onclick="removeManualChainStep(${idx})">✕</button>
+        </div>
+      `).join('');
+    }
+  }
+
+  const ro = _orchModeState.role_overrides || {};
+  for (const role of ['architect', 'coder', 'fixer', 'auditor']) {
+    const el = document.getElementById(`manual-role-${role}`);
+    if (el && document.activeElement !== el) el.value = ro[role] || '';
+  }
+  const failSel = document.getElementById('manual-on-step-failure');
+  if (failSel) failSel.value = _orchModeState.on_step_failure === 'stop' ? 'stop' : 'next';
+  const rwInput = document.getElementById('setting-max-ide-reworks');
+  if (rwInput && document.activeElement !== rwInput) rwInput.value = String(_orchModeState.max_ide_reworks || 2);
+
+  const presetSel = document.getElementById('manual-preset-select');
+  if (presetSel) {
+    const names = Object.keys(_orchModeState.presets || {});
+    if (names.length === 0) {
+      presetSel.innerHTML = '<option value="">— Нет сохранённых пресетов —</option>';
+    } else {
+      presetSel.innerHTML = names.map(n => `<option value="${escapeHtml(n)}" ${_orchModeState.active_preset === n ? 'selected' : ''}>${escapeHtml(n)}</option>`).join('');
+    }
+  }
+}
+
+function addManualChainStep() {
+  if (!Array.isArray(_orchModeState.manual_chain)) _orchModeState.manual_chain = [];
+  _orchModeState.manual_chain.push({ contour: 'google:gemini-web', model: 'gemini-4-neon', enabled: true });
+  renderManualChainEditor();
+}
+
+function moveManualChainStep(idx, delta) {
+  const arr = _orchModeState.manual_chain || [];
+  const next = idx + delta;
+  if (next < 0 || next >= arr.length) return;
+  const tmp = arr[idx];
+  arr[idx] = arr[next];
+  arr[next] = tmp;
+  renderManualChainEditor();
+}
+
+function removeManualChainStep(idx) {
+  const arr = _orchModeState.manual_chain || [];
+  arr.splice(idx, 1);
+  renderManualChainEditor();
+}
+
+function _collectOrchEditorPayload() {
+  const modeSel = document.getElementById('setting-orch-mode');
+  const failSel = document.getElementById('manual-on-step-failure');
+  const rwInput = document.getElementById('setting-max-ide-reworks');
+  const roleOverrides = {};
+  for (const role of ['architect', 'coder', 'fixer', 'auditor']) {
+    const val = (document.getElementById(`manual-role-${role}`)?.value || '').trim();
+    if (val) roleOverrides[role] = val;
+  }
+  const steps = (_orchModeState.manual_chain || [])
+    .filter(s => (s.model || '').trim())
+    .map(s => ({ contour: s.contour || 'google:gemini-web', model: s.model.trim(), enabled: s.enabled !== false }));
+  return {
+    mode: modeSel ? modeSel.value : (_orchModeState.mode || 'auto'),
+    manual_chain: steps,
+    role_overrides: roleOverrides,
+    on_step_failure: failSel ? failSel.value : 'next',
+    max_ide_reworks: Math.max(1, Math.min(10, Number(rwInput?.value || 2) || 2)),
+  };
+}
+
+async function onOrchModeSelectChange(mode) {
+  applyModeButtonsUI(mode);
+  state.mode = mode;
+  await saveOrchestrationMode();
+}
+
+async function loadOrchestrationMode() {
+  try {
+    const res = await fetch('/v1/ui/orchestration-mode');
+    if (!res.ok) return;
+    const d = await res.json();
+    if (!d || d.ok === false) return;
+    _orchModeState = {
+      mode: d.mode || 'auto',
+      manual_chain: Array.isArray(d.manual_chain) && d.manual_chain.length ? d.manual_chain : _orchModeState.manual_chain,
+      role_overrides: d.role_overrides || {},
+      on_step_failure: d.on_step_failure || 'next',
+      active_preset: d.active_preset || null,
+      presets: d.presets || {},
+      max_ide_reworks: d.max_ide_reworks || 2,
+    };
+    state.mode = _orchModeState.mode;
+    applyModeButtonsUI(_orchModeState.mode);
+    renderManualChainEditor();
+  } catch (e) {}
+}
+
+async function saveOrchestrationMode() {
+  const payload = _collectOrchEditorPayload();
+  try {
+    const res = await fetch('/v1/ui/orchestration-mode', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || `HTTP ${res.status}`);
+    _orchModeState.mode = d.mode;
+    _orchModeState.manual_chain = d.manual_chain || [];
+    _orchModeState.role_overrides = d.role_overrides || {};
+    _orchModeState.on_step_failure = d.on_step_failure || 'next';
+    _orchModeState.max_ide_reworks = d.max_ide_reworks || 2;
+    state.mode = d.mode;
+    applyModeButtonsUI(d.mode);
+    renderManualChainEditor();
+    showToast(`Режим '${d.mode}' и цепочка сохранены`, 'success');
+  } catch (e) {
+    showToast('Ошибка сохранения режима оркестрации: ' + e.message, 'err');
+  }
+}
+
+async function saveManualPreset() {
+  const nameInput = document.getElementById('manual-preset-name');
+  const name = (nameInput?.value || '').trim();
+  if (!name) {
+    showToast('Введите имя пресета для сохранения', 'warn');
+    return;
+  }
+  const collected = _collectOrchEditorPayload();
+  try {
+    const res = await fetch('/v1/ui/orchestration-presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name,
+        steps: collected.manual_chain,
+        role_overrides: collected.role_overrides,
+        on_step_failure: collected.on_step_failure,
+      }),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || `HTTP ${res.status}`);
+    _orchModeState.presets = d.presets || {};
+    _orchModeState.active_preset = d.active_preset || name;
+    if (nameInput) nameInput.value = '';
+    renderManualChainEditor();
+    showToast(`Пресет '${name}' сохранён`, 'success');
+  } catch (e) {
+    showToast('Ошибка сохранения пресета: ' + e.message, 'err');
+  }
+}
+
+async function applyManualPreset() {
+  const sel = document.getElementById('manual-preset-select');
+  const name = (sel?.value || '').trim();
+  if (!name) return;
+  try {
+    const res = await fetch(`/v1/ui/orchestration-presets/${encodeURIComponent(name)}/apply`, { method: 'POST' });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || `HTTP ${res.status}`);
+    _orchModeState.mode = d.mode || 'manual';
+    _orchModeState.manual_chain = d.manual_chain || [];
+    _orchModeState.role_overrides = d.role_overrides || {};
+    _orchModeState.on_step_failure = d.on_step_failure || 'next';
+    _orchModeState.active_preset = d.active_preset || name;
+    state.mode = _orchModeState.mode;
+    applyModeButtonsUI(_orchModeState.mode);
+    renderManualChainEditor();
+    showToast(`Применён пресет '${name}'`, 'success');
+  } catch (e) {
+    showToast('Ошибка применения пресета: ' + e.message, 'err');
+  }
+}
+
+async function deleteManualPreset() {
+  const sel = document.getElementById('manual-preset-select');
+  const name = (sel?.value || '').trim();
+  if (!name) return;
+  try {
+    const res = await fetch(`/v1/ui/orchestration-presets/${encodeURIComponent(name)}`, { method: 'DELETE' });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || `HTTP ${res.status}`);
+    _orchModeState.presets = d.presets || {};
+    _orchModeState.active_preset = d.active_preset || null;
+    renderManualChainEditor();
+    showToast(`Пресет '${name}' удалён`, 'info');
+  } catch (e) {
+    showToast('Ошибка удаления пресета: ' + e.message, 'err');
+  }
+}
+
+async function connectManualLocalModel() {
+  const tagInput = document.getElementById('manual-local-model-tag');
+  const roleSel = document.getElementById('manual-local-model-role');
+  const tag = (tagInput?.value || '').trim();
+  const role = roleSel ? roleSel.value : 'executor';
+  if (!tag) {
+    showToast('Введите тег локальной модели Ollama', 'warn');
+    return;
+  }
+  try {
+    const res = await fetch('/v1/ui/local-models/connect', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: tag, role }),
+    });
+    const d = await res.json();
+    if (!res.ok || !d.ok) {
+      throw new Error(d.detail || d.error || `HTTP ${res.status}`);
+    }
+    showModelsLog(d.message || `Подключена ${d.model}`);
+    showToast(d.message || `Подключена ${d.model}`, 'success');
+    fetchAccountsAndModels();
+    fetchHardwareAdvisor(false);
+  } catch (e) {
+    showToast('Ошибка подключения модели: ' + e.message, 'err');
+  }
 }
 
 function renderPoolTotalsBar() {
@@ -1891,6 +3055,9 @@ function renderAccountsTable() {
     let statusBadgeHtml = '';
     if (isStopped) {
       statusBadgeHtml = `<span class="mini-badge rose">${escapeHtml(acc.status)}</span>`;
+    } else if (acc.mesh_state === 'rejected') {
+      const rejReason = acc.mesh_reason || 'невалидный ключ';
+      statusBadgeHtml = `<span class="mini-badge rose" title="${escapeHtml(rejReason)}">Отклонён: ${escapeHtml(rejReason)}</span>`;
     } else if (qInfo && qInfo.status === 'rpm_cooldown') {
       const rem = Math.max(1, Number(qInfo.cooldown_remaining_s || 0));
       const untilTs = qInfo.reset_at ? Number(qInfo.reset_at) : (Date.now() / 1000 + rem);
@@ -1900,10 +3067,23 @@ function renderAccountsTable() {
         ? new Date(Number(qInfo.reset_at) * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
         : '00:00 PT';
       statusBadgeHtml = `<span class="mini-badge rose">RPD 429 · до ${escapeHtml(hhmm)}</span>`;
+    } else if (acc.mesh_state === 'cooldown') {
+      const rem = Math.max(1, Number(acc.cooldown_remaining_s || 0));
+      const codePart = acc.last_http_status ? `HTTP ${acc.last_http_status}` : 'Cooldown';
+      const titleMsg = acc.mesh_reason || codePart;
+      statusBadgeHtml = `<span class="mini-badge amber" title="${escapeHtml(titleMsg)}">${escapeHtml(codePart)} · ${escapeHtml(rem)}s</span>`;
     } else {
-      const usageSuffix = (rpmUsed > 0 || rpdUsed > 0) ? ` · ${rpmUsed}/${rpdUsed}` : '';
-      statusBadgeHtml = `<span class="mini-badge emerald">OK${escapeHtml(usageSuffix)}</span>`;
+      const reqCount = Number(acc.mesh_requests || 0);
+      const usageSuffix = (rpmUsed > 0 || rpdUsed > 0) ? ` · ${rpmUsed}/${rpdUsed}` : (reqCount > 0 ? ` · ${reqCount} запр.` : '');
+      const poolHint = acc.mesh_pool ? `Пул: ${acc.mesh_pool}` : 'Активен';
+      statusBadgeHtml = `<span class="mini-badge emerald" title="${escapeHtml(poolHint)}">OK${escapeHtml(usageSuffix)}</span>`;
     }
+    const healthChipHtml = (acc.health_score != null)
+      ? ` <span class="mini-badge ${Number(acc.health_score) >= 70 ? 'emerald' : (Number(acc.health_score) >= 40 ? 'amber' : 'rose')}" title="CB: ${escapeHtml(acc.cb_state || 'CLOSED')}${acc.parse_rate != null ? ` · парсинг ${Math.round(Number(acc.parse_rate))}%` : ''}">Health ${Math.round(Number(acc.health_score))}% · ${escapeHtml(acc.cb_state || 'CLOSED')}</span>`
+      : '';
+    const cbResetBtnHtml = (acc.cb_state && acc.cb_state !== 'CLOSED' && acc.health_contour)
+      ? `<button type="button" onclick="resetCircuitBreaker('${escapeHtml(acc.health_contour)}')" class="btn btn-ghost btn-sm">Сбросить CB</button>`
+      : '';
 
     return `
       <tr>
@@ -1918,8 +3098,9 @@ function renderAccountsTable() {
         <td><div class="model-chip-list">${modelsHtml}</div></td>
         <td><span class="model-chip">${escapeHtml(quotaText)}</span></td>
         <td style="font-family:var(--font-mono);">${escapeHtml(pingVal)}</td>
-        <td>${statusBadgeHtml}</td>
+        <td>${statusBadgeHtml}${healthChipHtml}</td>
         <td style="text-align:right;white-space:nowrap;">
+          ${cbResetBtnHtml}
           ${isWeb ? `<button type="button" onclick="startWebAuth('${escapeHtml(acc.provider)}','${escapeHtml(acc.id)}')" class="btn btn-ghost btn-sm">Вход</button>` : ''}
           <button type="button" onclick="pingAccount('${escapeHtml(acc.id)}')" class="btn btn-ghost btn-sm">Пинг</button>
           <button type="button" onclick="toggleAccountStatus('${escapeHtml(acc.id)}')" class="btn ${isStopped ? 'btn-enable-accent' : 'btn-ghost'} btn-sm">${isStopped ? 'Включить' : 'Пауза'}</button>
@@ -2103,7 +3284,7 @@ async function startWebAuth(provider, accountId) {
 }
 
 function promptAddWebAccount() {
-  const prov = prompt('Провайдер (gemini, chatgpt, claude, deepseek, qwen, grok):', 'gemini');
+  const prov = prompt('Провайдер (aistudio-web, gemini, chatgpt, claude, deepseek, qwen, grok):', 'aistudio-web');
   if (!prov) return;
   const accId = prompt('ID нового веб-аккаунта:', `${prov.trim().toLowerCase()}-work`);
   if (!accId) return;
@@ -2683,7 +3864,7 @@ async function checkUpdates(opts = {}) {
       }
       if (!opts.autoPrompt) openUpdateModal(data);
     } else if (!opts.autoPrompt) {
-      showToast(`Установлена актуальная версия v${data.current_version || '1.2.0'}`, 'success');
+      showToast(`Установлена актуальная версия v${data.current_version || '1.4.0'}`, 'success');
     }
   } catch (e) {}
 }
@@ -2870,10 +4051,14 @@ window.addEventListener('DOMContentLoaded', () => {
   }
 
   fetchSystemStatus();
+  loadPersistedSettings();
+  loadOrchestrationMode();
+  fetchHardwareAdvisor();
   connectActivityStream();
   fetchAccountsAndModels();
   syncConnectedModels();
   fetchIdeIntegrations();
+  refreshIdeDiscovery();
   fetchRealHistory();
   loadOrchestrationConfig();
 

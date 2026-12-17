@@ -180,6 +180,10 @@ _cached_profile_entry: Optional[tuple[float, HardwareProfile]] = None
 def check_ollama_status(force_refresh: bool = False) -> tuple[bool, List[str]]:
     """Checks if local Ollama daemon is reachable and lists its installed models (10s TTL cache)."""
     global _cached_ollama_status
+    from core.config import config as app_cfg, is_provider_enabled_by_policy
+    ollama_ok, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
+    if not ollama_ok:
+        return False, []
     now = time.monotonic()
     with _HARDWARE_LOCK:
         if (

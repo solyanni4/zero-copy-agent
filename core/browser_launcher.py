@@ -115,8 +115,13 @@ class BrowserLauncher:
             return False
 
     def _get_lock(self) -> asyncio.Lock:
-        if self._async_lock is None:
+        try:
+            loop_id = id(asyncio.get_running_loop())
+        except RuntimeError:
+            loop_id = 0
+        if self._async_lock is None or getattr(self, "_async_lock_loop_id", None) != loop_id:
             self._async_lock = asyncio.Lock()
+            self._async_lock_loop_id = loop_id
         return self._async_lock
 
     def set_bridge_check_callback(self, cb: Optional[Callable[[], bool]]) -> None:
@@ -275,16 +280,28 @@ class BrowserLauncher:
                 args.append(url)
             return args
 
+        ext_override = (
+            os.getenv("ZCA_CHROME_EXTENSION_DIR")
+            or getattr(getattr(config, "browser", None), "extension_dir", None)
+        )
+        ext_dir = Path(str(ext_override).strip()).resolve() if ext_override else self.get_extension_dir()
+
         args = [
             str(browser.executable),
             f"--user-data-dir={profile_dir}",
             "--no-first-run",
             "--no-default-browser-check",
+            "--disable-background-networking",
+            "--disable-sync",
+            "--disable-default-apps",
+            "--disable-background-timer-throttling",
+            "--metrics-recording-only",
         ]
         if cdp_port is not None:
             args.append(f"--remote-debugging-port={int(cdp_port)}")
+            if ext_override and ext_dir.is_dir():
+                args.append(f"--load-extension={ext_dir}")
         else:
-            ext_dir = self.get_extension_dir()
             if ext_dir.is_dir():
                 args.extend([
                     f"--load-extension={ext_dir}",
@@ -538,6 +555,23 @@ class BrowserLauncher:
                 await asyncio.sleep(0.25)
 
             return self.get_cdp_url() if await asyncio.to_thread(self.is_cdp_ready, 0.8) else None
+
+    async def force_reset(self, engine_family: str = "chromium") -> bool:
+        """Forcibly terminates any hung isolated browser process, clears locks, and frees CDP port 9222."""
+        async with self._get_lock():
+            try:
+                await asyncio.to_thread(self.shutdown)
+            except Exception as exc:
+                logger.debug(f"[BrowserLauncher] force_reset shutdown note: {exc}")
+            try:
+                await asyncio.to_thread(self._terminate_orphaned_profile_processes, engine_family)
+                await asyncio.to_thread(self._cleanup_stale_locks, engine_family)
+            except Exception as exc:
+                logger.debug(f"[BrowserLauncher] force_reset cleanup note: {exc}")
+            self._process = None
+            self._cdp_port = None
+            logger.warning("[BrowserLauncher] Isolated CDP browser process forcibly reset (port 9222 released).")
+            return True
 
     async def ensure_background_running(
         self,

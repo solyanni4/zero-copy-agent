@@ -62,10 +62,11 @@ if sys.platform == "win32":
         pass
 
 def sync_mesh_from_subscriptions(sub_cfg=None):
-    """Synchronizes registered and active provider API keys into QuotaMesh pool."""
+    """Synchronizes registered and active provider API keys into QuotaMesh pool under active ExecutionPolicy."""
     if sub_cfg is None:
         sub_cfg, _ = config_healer.load_or_create()
-    mesh.sync_active_accounts(getattr(sub_cfg, "accounts", []))
+    mesh.sync_active_accounts(getattr(sub_cfg, "accounts", []), execution_policy=getattr(config, "execution", None))
+    model_registry._last_refresh = 0.0
 
 orchestrator = HybridOrchestrator(browser_engine=engine)
 init_mcp(orchestrator)
@@ -91,9 +92,11 @@ async def lifespan(app: FastAPI):
     print(f"\n=======================================================")
     print(f"  [ZCA] zero-copy-agent v{__version__} is active!")
     print(f"=======================================================")
+    from core.config import get_data_dir
     print(f"  API Endpoint : http://{client_host}:{config.server.port}/v1")
     print(f"  MCP Server   : http://{client_host}:{config.server.port}/mcp (Streamable HTTP) | /sse (SSE)")
     print(f"  Default Model: {config.models.default}")
+    print(f"  Data Dir     : {get_data_dir()}")
     if heal_mods:
         print(f"  Config Healer: {len(heal_mods)} auto-repairs executed [OK]")
     print(f"")
@@ -138,7 +141,8 @@ async def lifespan(app: FastAPI):
         pass
 
     ollama_bg_task = None
-    if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+    exec_profile_val = str(getattr(getattr(getattr(config, "execution", None), "profile", None), "value", getattr(getattr(config, "execution", None), "profile", "web_local"))).lower()
+    if exec_profile_val != "web_only" and getattr(getattr(config, "policies", None), "auto_launch_ollama", False):
         async def _autostart_ollama_and_sync():
             try:
                 from core.ollama_launcher import ollama_launcher
@@ -155,6 +159,7 @@ async def lifespan(app: FastAPI):
         ollama_bg_task = asyncio.create_task(_autostart_ollama_and_sync())
 
     yield
+    logger.info("[INIT] Shutting down zero-copy-agent...")
     print("[INIT] Shutting down zero-copy-agent...")
     if ollama_bg_task and not ollama_bg_task.done():
         ollama_bg_task.cancel()
@@ -172,12 +177,23 @@ async def lifespan(app: FastAPI):
 
 logger = logging.getLogger("zca.main")
 from core.log_collector import (
+    _is_running_under_pytest,
     install_log_handler,
     log_buffer,
     read_ollama_server_log_tail,
     fetch_ollama_runtime_status,
 )
 install_log_handler()
+if (
+    activity_tracker.storage_path is None
+    and not _is_running_under_pytest()
+    and not os.environ.get("ZCA_DISABLE_LOG_PERSISTENCE")
+):
+    try:
+        from core.config import get_data_dir as _get_zca_data_dir
+        activity_tracker.configure_storage(_get_zca_data_dir() / "activity_events.jsonl", auto_load=True)
+    except Exception:
+        pass
 
 app = FastAPI(
     title="zero-copy-agent",
@@ -201,6 +217,8 @@ else:
     allowed_origins = [
         "http://127.0.0.1:8000",
         "http://localhost:8000",
+        f"http://127.0.0.1:{config.server.port}",
+        f"http://localhost:{config.server.port}",
         "http://127.0.0.1:3000",
         "http://localhost:3000",
         "http://127.0.0.1:5173",
@@ -636,25 +654,119 @@ async def app_quit(request: Request):
     return {"status": "ok", "message": "Завершение работы"}
 
 
+@app.post("/v1/app/restart")
+async def app_restart(request: Request):
+    """Restarts the embedded server (optionally switching to newly saved port in desktop mode)."""
+    body: Dict[str, Any] = {}
+    try:
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw.decode("utf-8")) or {}
+    except Exception:
+        body = {}
+    target_port = body.get("port") or config.server.port
+    d_app = getattr(request.app.state, "desktop_app", None)
+    if d_app is not None and hasattr(d_app, "restart_server_on_port"):
+        d_app.restart_server_on_port(target_port)
+        return {
+            "ok": True,
+            "status": "restarting",
+            "target_port": int(target_port),
+            "manual_restart": False,
+            "message": f"Сервер перезапускается на порту {int(target_port)}...",
+        }
+    if d_app is not None and hasattr(d_app, "restart_server"):
+        d_app.restart_server()
+        return {
+            "ok": True,
+            "status": "restarting",
+            "target_port": int(target_port),
+            "manual_restart": False,
+            "message": f"Сервер перезапускается на порту {int(target_port)}...",
+        }
+    return {
+        "ok": True,
+        "status": "manual_restart_required",
+        "target_port": int(target_port),
+        "manual_restart": True,
+        "message": f"Порт {int(target_port)} сохранён. Перезапустите процесс zero-copy-agent для применения нового порта.",
+    }
+
+
+@app.post("/api/pipeline/rework")
+async def api_pipeline_rework(request: Request):
+    """Targeted IDE -> ZCA rework endpoint with compact context and max_reworks guard."""
+    try:
+        body = await request.json()
+        if not isinstance(body, dict):
+            return {"ok": False, "status": "error", "error": "Ожидался JSON-объект"}
+        from core.pipeline import execute_ide_rework
+        return await execute_ide_rework(
+            workspace_dir=str(body.get("workspace_dir") or "."),
+            target_file=str(body.get("target_file") or ""),
+            issues=body.get("issues"),
+            task_id=body.get("task_id"),
+            current_code=body.get("current_code"),
+            mode=body.get("mode"),
+            max_reworks=body.get("max_reworks"),
+            orchestrator=orchestrator,
+        )
+    except Exception as exc:
+        return {"ok": False, "status": "error", "error": str(exc)}
+
+
 @app.get("/health")
+@app.get("/api/health")
 async def health_check(request: Request):
     """Health check endpoint for homelab monitors and clients."""
-    ollama_ok = await orchestrator.ollama.is_authenticated()
-    ollama_models = await orchestrator.ollama.list_models() if ollama_ok else []
+    local_llm_enabled = bool(
+        getattr(getattr(config, "execution", None), "local_llm_enabled", True)
+        and getattr(getattr(config, "policies", None), "local_llm_enabled", True)
+    )
+    if local_llm_enabled:
+        ollama_ok = await orchestrator.ollama.is_authenticated()
+        ollama_models = await orchestrator.ollama.list_models() if ollama_ok else []
+    else:
+        ollama_ok = False
+        ollama_models = []
     savings_summary = await asyncio.to_thread(analytics.get_summary)
+    mesh_health = mesh.get_pool_health() if hasattr(mesh, "get_pool_health") else {}
+    channel_health = mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {}
+    channel_cooldowns = mesh.get_channel_cooldowns() if hasattr(mesh, "get_channel_cooldowns") else {}
+    from core.config import get_data_dir, is_ide_enabled, normalize_ide_auto_connect_policy
+    d_app = getattr(request.app.state, "desktop_app", None)
+    active_port = int(getattr(d_app, "port", config.server.port) or config.server.port or 8000)
+    antigravity_enabled = is_ide_enabled("antigravity", config)
+    ide_policy = normalize_ide_auto_connect_policy(
+        getattr(getattr(config, "ide_integrations", None), "auto_connect_policy", "allowed_only")
+    )
     data = {
         "status": "ok",
         "service": "zero-copy-agent",
         "version": __version__,
+        "data_dir": str(get_data_dir()),
+        "server_port": active_port,
+        "configured_port": int(config.server.port),
         "mcp_enabled": True,
-        "mcp_sse_url": f"http://127.0.0.1:{config.server.port}/sse",
+        "mcp_url": f"http://127.0.0.1:{active_port}/mcp",
+        "mcp_sse_url": f"http://127.0.0.1:{active_port}/sse",
         "dlp_shield_active": True,
         "bpe_compression": "L1+L2 Active",
         "browser_engine": "playwright" if engine.is_ready else "simulator",
         "active_provider": engine.active_provider,
         "default_model": config.models.default,
+        "local_llm_enabled": local_llm_enabled,
+        "local_llm_disabled_by_user": not local_llm_enabled,
+        "antigravity_enabled": antigravity_enabled,
+        "antigravity_disabled_by_user": not antigravity_enabled,
+        "ide_auto_connect_policy": ide_policy,
         "ollama_available": ollama_ok,
         "ollama_models": ollama_models,
+        "logging_enabled": bool(getattr(getattr(config, "logging", None), "enabled", True)),
+        "logging_level": str(getattr(getattr(config, "logging", None), "level", "INFO")),
+        "mesh_health": mesh_health,
+        "channel_health": channel_health,
+        "channel_cooldowns": channel_cooldowns,
         "active_aliases": orchestrator.aliases,
         "savings_summary": savings_summary
     }
@@ -700,9 +812,12 @@ async def get_cognitive_events(limit: int = 30):
 
 @app.get("/v1/models")
 async def list_models(request: Request, include_inactive: bool = False, refresh: bool = False):
-    """Returns available models, filtering only currently connected ones by default."""
+    """Returns immutable snapshot of routable models (0 network calls unless explicit refresh=true)."""
     hide_inactive = config.ux.hide_inactive_models and not include_inactive
-    models_data = await orchestrator.discover_models(force=refresh, include_inactive=not hide_inactive)
+    if not refresh and getattr(model_registry, "_last_refresh", 0.0) > 0:
+        models_data = list(model_registry.get_snapshot_cards(include_inactive=not hide_inactive))
+    else:
+        models_data = await orchestrator.discover_models(force=refresh, include_inactive=not hide_inactive)
     if is_browser_request(request):
         cards_html = ""
         for m in models_data:
@@ -733,6 +848,111 @@ async def list_models(request: Request, include_inactive: bool = False, refresh:
         return render_styled_api_page("Каталог моделей (/v1/models)", "/v1/models", {"object": "list", "data": raw_list}, summary_html=summary)
     return ModelListResponse(data=models_data)
 
+@app.get("/admin/providers/status")
+async def admin_providers_status():
+    """Returns diagnostic status of all providers, including policy-disabled ones."""
+    if not getattr(model_registry, "_provider_status_rows", None):
+        await orchestrator.discover_models(force=False, include_inactive=True)
+    return model_registry.get_providers_status_report(mesh=mesh, policy=getattr(config, "execution", None))
+
+
+@app.get("/api/web-sessions")
+async def api_list_web_sessions(
+    limit: int = 50,
+    account: Optional[str] = None,
+    status: Optional[str] = None,
+    contour: Optional[str] = None,
+    role_tag: Optional[str] = None,
+):
+    """Returns lightweight previews from the in-memory Chrome Bridge inspector ring buffer + channel cooldowns."""
+    from core.browser_session import web_session_inspector
+    from core.config import VALID_CONTOURS, VALID_ROLE_TAGS
+    from core.adaptive_router import adaptive_pre_tier0
+    exec_cfg = getattr(config, "execution", None)
+    return {
+        "status": "ok",
+        "jsonl_enabled": bool(getattr(exec_cfg, "web_sessions_jsonl_enabled", False)),
+        "log_full_sessions": bool(getattr(exec_cfg, "log_full_sessions", False)),
+        "available_contours": list(VALID_CONTOURS),
+        "available_roles": list(VALID_ROLE_TAGS),
+        "channel_cooldowns": mesh.get_channel_cooldowns() if hasattr(mesh, "get_channel_cooldowns") else {},
+        "channel_health": mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {},
+        "routing_decisions": adaptive_pre_tier0.get_recent_decisions(limit=25),
+        "sessions": web_session_inspector.list_previews(
+            limit=max(1, min(100, limit)),
+            account=account,
+            status=status,
+            contour=contour,
+            role_tag=role_tag,
+        ),
+    }
+
+
+@app.post("/api/web-sessions/circuit-breaker/reset")
+async def api_reset_circuit_breaker(request: Request):
+    """Force-resets one or all persisted Circuit Breakers in quota_state.json."""
+    body: Dict[str, Any] = {}
+    try:
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw.decode("utf-8")) or {}
+    except Exception:
+        body = {}
+    target = str(body.get("channel") or body.get("key") or "").strip().lower()
+    reset_count = mesh.reset_circuit_breaker(target or None) if hasattr(mesh, "reset_circuit_breaker") else 0
+    return {
+        "status": "ok",
+        "reset_count": reset_count,
+        "channel_health": mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {},
+    }
+
+
+@app.post("/api/web-sessions/cooldowns/reset")
+async def api_reset_web_channel_cooldown(request: Request):
+    """Force-resets one or all persisted channel cooldowns in quota_state.json."""
+    body: Dict[str, Any] = {}
+    try:
+        raw = await request.body()
+        if raw:
+            body = json.loads(raw.decode("utf-8")) or {}
+    except Exception:
+        body = {}
+    channel = str(body.get("channel") or "").strip().lower()
+    if channel:
+        mesh.clear_channel_cooldown(channel)
+    else:
+        mesh.clear_all_channel_cooldowns()
+    return {"status": "ok", "channel_cooldowns": mesh.get_channel_cooldowns()}
+
+
+@app.get("/api/web-sessions/{request_id}")
+async def api_get_web_session_detail(request_id: str):
+    """Returns full prompt and raw response for a single Chrome Bridge call."""
+    from core.browser_session import web_session_inspector
+    detail = web_session_inspector.get_detail(request_id)
+    if detail is None:
+        raise HTTPException(status_code=404, detail="Web session trace not found")
+    return {"status": "ok", "session": detail}
+
+
+@app.post("/api/web-sessions/settings")
+async def api_update_web_session_settings(request: Request):
+    """Toggles optional rotated JSONL trace logging and full prompt/response capture in Web Sessions."""
+    from core.config import save_config
+    body = await request.json()
+    if "jsonl_enabled" in body:
+        config.execution.web_sessions_jsonl_enabled = bool(body.get("jsonl_enabled"))
+    if "log_full_sessions" in body or "capture_session_payloads" in body:
+        raw_val = body["log_full_sessions"] if "log_full_sessions" in body else body["capture_session_payloads"]
+        config.execution.log_full_sessions = bool(raw_val)
+    await asyncio.to_thread(save_config, config)
+    return {
+        "status": "ok",
+        "jsonl_enabled": bool(getattr(config.execution, "web_sessions_jsonl_enabled", False)),
+        "log_full_sessions": bool(getattr(config.execution, "log_full_sessions", False)),
+    }
+
+
 @app.get("/v1/integrations/scan")
 async def api_scan_integrations():
     """Returns detected IDEs and AI agent configuration statuses."""
@@ -741,8 +961,20 @@ async def api_scan_integrations():
 
 @app.post("/v1/integrations/apply/{target}")
 async def api_apply_integration(target: str):
-    """Configures requested IDE or agent with pre-backup."""
-    results = await asyncio.to_thread(configure_targets, [target])
+    """Configures requested IDE or agent with pre-backup using active server port."""
+    from core.config import is_ide_enabled
+    if str(target or "").strip().lower() == "antigravity" and not is_ide_enabled("antigravity", config):
+        return {
+            "status": "disabled",
+            "ok": False,
+            "message": "Подключение к Antigravity отключено пользователем. Включите тумблер Antigravity для синхронизации.",
+            "results": [{
+                "target": "Google Antigravity",
+                "success": False,
+                "message": "Отключено пользователем (antigravity_enabled=false)",
+            }],
+        }
+    results = await asyncio.to_thread(configure_targets, [target], False, config.server.port)
     return {
         "status": "ok",
         "results": [{"target": r[0], "success": r[1], "message": r[2]} for r in results]
@@ -975,11 +1207,57 @@ async def api_get_provider_presets():
 
 @app.get("/v1/providers/keys")
 async def api_get_provider_keys():
-    """Returns list of configured provider accounts with masked API keys."""
+    """Returns list of configured provider accounts with masked API keys and per-key QuotaMesh health."""
+    from core.config import resolve_contour
+    accounts = config_healer.list_accounts_masked()
+    pool_health = mesh.get_pool_health() if hasattr(mesh, "get_pool_health") else {}
+    channel_health = mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {}
+    by_id = {
+        ks.get("account_id"): ks
+        for ks in pool_health.get("key_statuses", [])
+        if ks.get("account_id")
+    }
+    for acc in accounts:
+        aid = acc.get("id")
+        kh = by_id.get(aid)
+        if kh:
+            acc["mesh_state"] = kh.get("status")
+            acc["mesh_pool"] = kh.get("pool")
+            acc["mesh_reason"] = kh.get("reason")
+            acc["last_http_status"] = kh.get("http_status")
+            acc["cooldown_remaining_s"] = kh.get("cooldown_remaining_s", 0)
+            acc["mesh_requests"] = kh.get("total_requests", 0)
+            acc["mesh_failures"] = kh.get("total_failures", 0)
+        elif acc.get("status") != "active":
+            acc["mesh_state"] = "inactive"
+            acc["mesh_reason"] = None
+        acc_contour = resolve_contour(
+            provider=acc.get("provider"),
+            channel=acc.get("channel") or ("chrome_bridge" if acc.get("auth_type") == "browser_session" else None),
+            account_id=aid,
+        )
+        matched_health = [
+            hv for hk, hv in channel_health.items()
+            if hk == acc_contour or hk.startswith(f"{acc_contour}:") or hv.get("channel") == acc_contour
+        ]
+        if matched_health:
+            worst_cb = "OPEN" if any(h.get("cb_state") == "OPEN" for h in matched_health) else (
+                "HALF_OPEN" if any(h.get("cb_state") == "HALF_OPEN" for h in matched_health) else "CLOSED"
+            )
+            avg_score = round(sum(float(h.get("health_score", 85.0)) for h in matched_health) / len(matched_health), 1)
+            p50_vals = [float(h["p50_ms"]) for h in matched_health if h.get("p50_ms") is not None]
+            parse_vals = [float(h["parse_rate"]) for h in matched_health if h.get("parse_rate") is not None]
+            acc["health_score"] = avg_score
+            acc["cb_state"] = worst_cb
+            acc["health_contour"] = acc_contour
+            acc["p50_ms"] = round(sum(p50_vals) / len(p50_vals), 1) if p50_vals else None
+            acc["parse_rate"] = round(sum(parse_vals) / len(parse_vals), 1) if parse_vals else None
     return {
         "status": "ok",
-        "accounts": config_healer.list_accounts_masked(),
-        "mesh_status": mesh.get_mesh_status()
+        "accounts": accounts,
+        "mesh_status": mesh.get_mesh_status(),
+        "mesh_health": pool_health,
+        "channel_health": channel_health,
     }
 
 @app.post("/v1/providers/probe")
@@ -1240,7 +1518,8 @@ async def api_ping_account(account_id: str):
             base_url = raw_url.replace("://0.0.0.0", "://127.0.0.1").rstrip("/")
             if base_url.endswith("/v1"):
                 base_url = base_url[:-3]
-            if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+            exec_prof_val = str(getattr(getattr(getattr(config, "execution", None), "profile", None), "value", getattr(getattr(config, "execution", None), "profile", "web_local"))).lower()
+            if exec_prof_val != "web_only" and getattr(getattr(config, "policies", None), "auto_launch_ollama", False):
                 from core.ollama_launcher import ollama_launcher
                 await ollama_launcher.ensure_running(base_url=base_url)
             tags_url = f"{base_url}/api/tags"
@@ -1443,7 +1722,7 @@ async def _send_bridge_rpc(msg_type: str, payload: Optional[Dict[str, Any]] = No
         _bridge_pending.pop(req_id, None)
 
 
-async def _bridge_send_gemini_prompt(prompt: str, model_id: str = "gemini-advanced") -> Dict[str, Any]:
+async def _bridge_send_gemini_prompt(prompt: str, model_id: str = "gemini-4-neon") -> Dict[str, Any]:
     return await _send_bridge_rpc(
         "gemini_prompt",
         {"prompt": prompt, "model": model_id, "url": "https://gemini.google.com/app"},
@@ -1921,11 +2200,12 @@ async def create_chat_completion(request: ChatCompletionRequest, http_request: R
 
 @app.get("/api/logs")
 async def api_get_logs(source: str = "all", level: str = "all", limit: int = 300):
-    """Returns ring-buffer logs for zca_server / local_llm plus live Ollama VRAM status."""
+    """Returns persisted + live ring-buffer logs for zca_server / local_llm plus live Ollama VRAM status."""
     await asyncio.to_thread(read_ollama_server_log_tail)
     ollama_base = getattr(getattr(orchestrator, "ollama", None), "base_url", None) or "http://127.0.0.1:11434"
     ollama_status = await fetch_ollama_runtime_status(base_url=ollama_base)
     rows = log_buffer.query(source=source, level=level, limit=limit)
+    cur_storage = log_buffer.storage_path
     return {
         "status": "ok",
         "zca_server_status": "online",
@@ -1933,6 +2213,9 @@ async def api_get_logs(source: str = "all", level: str = "all", limit: int = 300
         "ollama": ollama_status,
         "logs": rows,
         "count": len(rows),
+        "total_stored": log_buffer.count(),
+        "persisted": cur_storage is not None,
+        "storage_path": str(cur_storage) if cur_storage else None,
     }
 
 
@@ -1951,13 +2234,31 @@ async def api_export_logs(source: str = "all", level: str = "all"):
 
 
 @app.post("/api/logs/clear")
-async def api_clear_logs(source: str = "all"):
-    """Clears entries from the in-memory log ring-buffer."""
-    removed = log_buffer.clear(source=source)
-    return {"status": "ok", "removed": removed}
+async def api_clear_logs(request: Request, source: str = "all"):
+    """Clears entries from the log ring-buffer and persisted Data Dir storage."""
+    effective_source = source
+    if effective_source == "all":
+        try:
+            body_bytes = await request.body()
+            if body_bytes:
+                payload = json.loads(body_bytes.decode("utf-8", errors="replace"))
+                if isinstance(payload, dict) and payload.get("source"):
+                    effective_source = str(payload["source"])
+        except Exception:
+            pass
+    removed = log_buffer.clear(source=effective_source)
+    return {
+        "status": "ok",
+        "source": effective_source,
+        "removed": removed,
+        "remaining": log_buffer.count(),
+        "cleared_disk": bool(log_buffer.storage_path),
+    }
 
 
 if __name__ == "__main__":
+    from core.config import apply_workspace_dir_from_argv
+    apply_workspace_dir_from_argv()
     bind_host = os.getenv("ZCA_HOST") or getattr(config.server, "host", "127.0.0.1") or "127.0.0.1"
     uvicorn.run(
         "main:app",

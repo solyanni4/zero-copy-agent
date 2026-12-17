@@ -43,6 +43,8 @@ def test_find_executable_via_path_and_localappdata(tmp_path: Path, monkeypatch):
 @pytest.mark.asyncio
 async def test_ensure_running_skips_popen_when_already_online(monkeypatch):
     """If 127.0.0.1:11434/api/tags already responds, subprocess.Popen is never called."""
+    from core.config import ExecutionProfile
+    monkeypatch.setattr(config.execution, "profile", ExecutionProfile.WEB_LOCAL)
     launcher = OllamaLauncher()
     monkeypatch.setattr(launcher, "is_running", AsyncMock(return_value=True))
     popen_mock = MagicMock()
@@ -57,6 +59,8 @@ async def test_ensure_running_skips_popen_when_already_online(monkeypatch):
 @pytest.mark.asyncio
 async def test_ensure_running_starts_silent_serve_and_waits(tmp_path: Path, monkeypatch):
     """When offline, launches 'ollama serve' with CREATE_NO_WINDOW and waits for /api/tags."""
+    from core.config import ExecutionProfile
+    monkeypatch.setattr(config.execution, "profile", ExecutionProfile.WEB_LOCAL)
     launcher = OllamaLauncher()
     exe = tmp_path / "ollama.exe"
     exe.write_bytes(b"MZ")
@@ -90,6 +94,8 @@ async def test_ensure_running_starts_silent_serve_and_waits(tmp_path: Path, monk
 @pytest.mark.asyncio
 async def test_ensure_running_handles_not_installed(monkeypatch):
     """Returns False and sets status='not_installed' without crashing when ollama.exe is missing."""
+    from core.config import ExecutionProfile
+    monkeypatch.setattr(config.execution, "profile", ExecutionProfile.WEB_LOCAL)
     launcher = OllamaLauncher()
     monkeypatch.setattr(launcher, "is_running", AsyncMock(return_value=False))
     monkeypatch.setattr(launcher, "find_executable", lambda: None)

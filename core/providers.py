@@ -39,6 +39,7 @@ GOOGLE_EXCLUDED_MODEL_KEYWORDS: Tuple[str, ...] = (
     "computer-use",
     "deep-research",
     "decision",
+    "antigravity",
     "omni",
 )
 
@@ -261,12 +262,16 @@ def build_httpx_client_kwargs(
     target_url: str,
     timeout: Any
 ) -> Dict[str, Any]:
-    """Builds safe httpx.AsyncClient kwargs using resolve_http_proxy()."""
+    """Builds safe httpx.AsyncClient kwargs using resolve_http_proxy() with max_retries=0."""
+    resolved = resolve_http_proxy(proxy_setting, target_url=target_url)
+    transport_kwargs: Dict[str, Any] = {"retries": 0}
+    if resolved:
+        transport_kwargs["proxy"] = resolved
     kwargs: Dict[str, Any] = {
         "timeout": timeout,
         "trust_env": False,
+        "transport": httpx.AsyncHTTPTransport(**transport_kwargs),
     }
-    resolved = resolve_http_proxy(proxy_setting, target_url=target_url)
     if resolved:
         kwargs["proxy"] = resolved
     return kwargs
@@ -1150,3 +1155,87 @@ async def probe_provider_account(
             "models": [],
             "detail": f"Ошибка соединения: {type(e).__name__}: {e}",
         }
+
+
+# ---------------------------------------------------------------------------
+# Sprint 4 Extension Points (Interface-only scaffolding for paid Claude Sonnet)
+# ---------------------------------------------------------------------------
+
+class BudgetGuard:
+    """Thread-safe atomic budget reservation guard for paid escalation providers."""
+
+    def __init__(self, max_budget_usd: float = 0.0):
+        import threading
+        self.max_budget_usd = max(0.0, float(max_budget_usd))
+        self.spent_usd = 0.0
+        self.reserved_usd = 0.0
+        self._lock = threading.Lock()
+        self._reservations: Dict[str, float] = {}
+
+    def reserve(self, reservation_id: str, estimated_usd: float) -> bool:
+        amount = max(0.0, float(estimated_usd))
+        with self._lock:
+            if (self.spent_usd + self.reserved_usd + amount) > self.max_budget_usd:
+                return False
+            self.reserved_usd += amount
+            self._reservations[reservation_id] = amount
+            return True
+
+    def commit(self, reservation_id: str, actual_usd: float) -> None:
+        with self._lock:
+            est = self._reservations.pop(reservation_id, 0.0)
+            self.reserved_usd = max(0.0, self.reserved_usd - est)
+            self.spent_usd += max(0.0, float(actual_usd))
+
+    def release(self, reservation_id: str) -> None:
+        with self._lock:
+            est = self._reservations.pop(reservation_id, 0.0)
+            self.reserved_usd = max(0.0, self.reserved_usd - est)
+
+
+class AnthropicAdapter:
+    """
+    Interface scaffold for paid Claude Sonnet 5.5 escalation (not activated in web_local).
+    Enforces: escalation_only mode, 1h cache_control, push ratelimit headers, no temp/top_p/top_k/forced tool_choice.
+    """
+
+    MODEL_ID = "claude-sonnet-5-5"
+    MODE = "escalation_only"
+
+    def __init__(self, budget_guard: Optional[BudgetGuard] = None):
+        self.budget_guard = budget_guard or BudgetGuard(0.0)
+        self.last_ratelimits: Dict[str, str] = {}
+
+    def parse_ratelimit_headers(self, headers: Dict[str, Any]) -> Dict[str, str]:
+        parsed = {
+            str(k).lower(): str(v)
+            for k, v in (headers or {}).items()
+            if str(k).lower().startswith("anthropic-ratelimit-")
+        }
+        self.last_ratelimits.update(parsed)
+        return parsed
+
+    def build_request_payload(
+        self,
+        messages: List[Dict[str, Any]],
+        system_prompt: Optional[str] = None,
+        max_tokens: int = 4096,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.MODEL_ID,
+            "max_tokens": int(max_tokens),
+            "messages": list(messages),
+        }
+        if system_prompt:
+            payload["system"] = [
+                {
+                    "type": "text",
+                    "text": system_prompt,
+                    "cache_control": {"type": "ephemeral", "ttl": "1h"},
+                }
+            ]
+        if tools:
+            payload["tools"] = list(tools)
+        # Explicitly omit temperature, top_p, top_k, and forced tool_choice per Anthropic vNext spec
+        return payload

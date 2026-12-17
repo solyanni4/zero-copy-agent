@@ -13,8 +13,10 @@ from core.registry import ModelRegistry
 from main import app
 
 
-def test_v1_models_returns_clean_openai_catalog_with_all_active_providers():
+def test_v1_models_returns_clean_openai_catalog_with_all_active_providers(monkeypatch):
     """Verify /v1/models returns OpenAI-compatible JSON with Gemini, Anthropic, Ollama, and custom provider models."""
+    from core.config import ExecutionProfile, config as app_cfg
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.PAID_ESCALATION)
     client = TestClient(app)
     reg = ModelRegistry(ttl_seconds=0.1)
 

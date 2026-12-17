@@ -150,8 +150,10 @@ def test_chat_completions_non_stream_and_stream_record_events():
     assert stream_ev["source"] == "API"
 
 
-def test_chat_completions_anthropic_and_ollama_log_actual_provider_and_model():
+def test_chat_completions_anthropic_and_ollama_log_actual_provider_and_model(monkeypatch):
     """Verify external API provider and local Ollama routing via /v1/chat/completions log provider:model."""
+    from core.config import config as app_cfg, ExecutionProfile
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.API_MIXED)
     client = TestClient(app)
     activity_tracker.clear()
     mesh.clear()

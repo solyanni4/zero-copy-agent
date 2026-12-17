@@ -6,7 +6,7 @@ models appear in /v1/models and UI dropdowns.
 
 import time
 import logging
-from typing import List, Dict, Any, Optional, Set
+from typing import List, Dict, Any, Optional, Set, Tuple
 from pydantic import BaseModel, Field
 
 from core.models import ModelCard
@@ -14,12 +14,44 @@ from core.attribution import get_display_name
 
 logger = logging.getLogger("zcao.registry")
 
+NON_CHAT_MODEL_MARKERS: Tuple[str, ...] = (
+    "antigravity",
+    "gemini-decision-1",
+    "-tts",
+    "nano-banana",
+    "genie-",
+    "embed",
+    "lyria",
+    "robotics",
+    "aqa",
+)
+
+
+def is_chat_routable_model(model_id: str) -> bool:
+    """Returns False for non-chat/utility/media models excluded from /v1/models text pool."""
+    low = str(model_id or "").strip().lower()
+    if not low:
+        return False
+    return not any(marker in low for marker in NON_CHAT_MODEL_MARKERS)
+
+
+async def check_cdp_liveness(cdp_url: str = "http://127.0.0.1:9222/json/version", timeout_s: float = 1.5) -> bool:
+    """Checks Chrome Bridge CDP liveness strictly via GET /json/version (zero generation prompts)."""
+    import httpx
+    try:
+        async with httpx.AsyncClient(timeout=timeout_s, trust_env=False) as client:
+            resp = await client.get(cdp_url)
+            return resp.status_code == 200
+    except Exception:
+        return False
+
 class ProviderHealth(BaseModel):
     name: str
     connected: bool
     status_text: str
     last_checked: float = Field(default_factory=time.time)
     available_models: List[str] = Field(default_factory=list)
+    contour: Optional[str] = None
 
 class ModelRegistry:
     """
@@ -27,14 +59,41 @@ class ModelRegistry:
     and dynamically filters models down to only those that are currently active.
     """
 
-    def __init__(self, ttl_seconds: float = 20.0):
+    def __init__(self, ttl_seconds: float = 45.0, cdp_ttl_seconds: float = 25.0):
         self.ttl_seconds = ttl_seconds
+        self.cdp_ttl_seconds = cdp_ttl_seconds
         self._last_refresh = 0.0
+        self._last_cdp_check = 0.0
+        self._cdp_alive = False
         self._cached_active_cards: List[ModelCard] = []
         self._cached_all_cards: List[ModelCard] = []
+        self._snapshot_active: Tuple[ModelCard, ...] = ()
+        self._snapshot_all: Tuple[ModelCard, ...] = ()
         self._provider_health: Dict[str, ProviderHealth] = {}
+        self._provider_status_rows: List[Dict[str, Any]] = []
         self._subscriptions_mtime: float = 0.0
         self._config_mtime: float = 0.0
+
+    def get_snapshot_cards(self, include_inactive: bool = False) -> Tuple[ModelCard, ...]:
+        """Returns immutable in-memory snapshot with 0 network calls."""
+        return self._snapshot_all if include_inactive else self._snapshot_active
+
+    def get_providers_status_report(self, mesh: Any = None, policy: Any = None) -> Dict[str, Any]:
+        """Returns full diagnostic status for all providers including policy-disabled ones."""
+        from core.config import config as app_cfg
+        eff_policy = policy or getattr(app_cfg, "execution", None)
+        prof_val = getattr(getattr(eff_policy, "profile", None), "value", getattr(eff_policy, "profile", "web_local"))
+        return {
+            "profile": str(prof_val),
+            "cross_provider_fallback": bool(getattr(eff_policy, "cross_provider_fallback", False)),
+            "snapshot_age_s": round(max(0.0, time.time() - self._last_refresh), 2) if self._last_refresh else None,
+            "cdp_liveness": {
+                "alive": bool(self._cdp_alive),
+                "last_checked": self._last_cdp_check or None,
+            },
+            "providers": list(self._provider_status_rows),
+            "mesh_health": mesh.get_pool_health() if (mesh and hasattr(mesh, "get_pool_health")) else {},
+        }
 
     def check_disk_updates(self) -> bool:
         """Returns True and updates tracking if subscriptions.yaml or config.yaml mtime changed."""
@@ -74,10 +133,14 @@ class ModelRegistry:
         now = time.time()
 
         # 1. Local Ollama GPU
+        from core.config import config as app_cfg, is_provider_enabled_by_policy
         ollama_connected = False
         ollama_models: List[str] = []
         ollama_status = "Offline"
-        if ollama_driver:
+        ollama_policy_ok, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
+        if not ollama_policy_ok:
+            ollama_status = "Disabled by policy"
+        elif ollama_driver:
             try:
                 if await ollama_driver.is_authenticated():
                     raw_models = await ollama_driver.list_models()
@@ -97,7 +160,8 @@ class ModelRegistry:
             connected=ollama_connected,
             status_text=ollama_status,
             last_checked=now,
-            available_models=ollama_models
+            available_models=ollama_models,
+            contour="local:ollama",
         )
 
         # 2. Browser Session Engine (Gemini / ChatGPT / Claude Web)
@@ -108,6 +172,11 @@ class ModelRegistry:
             try:
                 active_prov = getattr(browser_engine, "active_provider", "gemini")
                 is_ready = getattr(browser_engine, "is_ready", False)
+                if (now - self._last_cdp_check) >= self.cdp_ttl_seconds:
+                    self._last_cdp_check = now
+                    self._cdp_alive = await check_cdp_liveness()
+                    if self._cdp_alive and hasattr(browser_engine, "is_ready") and not is_ready:
+                        is_ready = True
 
                 from core.healer import config_healer
                 sub_cfg, _ = config_healer.load_or_create()
@@ -157,7 +226,8 @@ class ModelRegistry:
             connected=browser_connected,
             status_text=browser_status,
             last_checked=now,
-            available_models=browser_models
+            available_models=browser_models,
+            contour="google:gemini-web",
         )
 
         # 3. Quota Mesh (Cloud API Keys & Web Pools)
@@ -225,7 +295,8 @@ class ModelRegistry:
             connected=mesh_connected,
             status_text=mesh_status,
             last_checked=now,
-            available_models=list(set(mesh_models))
+            available_models=list(set(mesh_models)),
+            contour="google:api",
         )
 
         self._provider_health = health
@@ -267,6 +338,7 @@ class ModelRegistry:
                 all_catalog.append({
                     "id": m,
                     "provider": "ollama",
+                    "contour": "local:ollama",
                     "connected": True,
                     "description": f"Local Ollama weights: {m}"
                 })
@@ -278,17 +350,59 @@ class ModelRegistry:
         # Check active accounts with valid API keys or active browser sessions from subscriptions.yaml
         sub_account_models: Set[str] = set()
         custom_account_items: List[Dict[str, Any]] = []
+        status_rows: List[Dict[str, Any]] = []
         try:
+            from core.config import config as app_cfg, is_provider_enabled_by_policy, resolve_execution_channel, resolve_contour
             from core.healer import config_healer
             from core.providers import (
                 is_google_provider_context,
                 normalize_google_model_id,
                 is_relevant_google_model,
             )
+            eff_policy = getattr(app_cfg, "execution", None)
             sub_cfg, _ = config_healer.load_or_create()
             for acc in sub_cfg.accounts:
                 has_creds = bool(acc.api_key and acc.api_key.strip()) or acc.auth_type in ("browser_session", "local")
-                acc_active = (acc.status == "active") and has_creds
+                acc_enabled = getattr(acc, "enabled", True)
+                policy_ok, policy_reason = is_provider_enabled_by_policy(
+                    provider=acc.provider,
+                    auth_type=acc.auth_type,
+                    protocol=getattr(acc, "protocol", None),
+                    base_url=getattr(acc, "base_url", None),
+                    policy=eff_policy,
+                    account_enabled=acc_enabled,
+                )
+                acc_active = (acc.status == "active") and has_creds and policy_ok
+                channel = resolve_execution_channel(
+                    acc.provider,
+                    acc.auth_type,
+                    getattr(acc, "protocol", None),
+                    getattr(acc, "base_url", None),
+                )
+                acc_contour = resolve_contour(
+                    provider=acc.provider,
+                    channel=channel,
+                    auth_type=acc.auth_type,
+                    protocol=getattr(acc, "protocol", None),
+                    base_url=getattr(acc, "base_url", None),
+                    account_id=acc.id,
+                )
+                kh = mesh.get_account_health(acc.id) if (mesh and hasattr(mesh, "get_account_health")) else None
+                status_rows.append({
+                    "account_id": acc.id,
+                    "provider": acc.provider,
+                    "channel": channel,
+                    "contour": acc_contour,
+                    "auth_type": acc.auth_type,
+                    "discovered": len(acc.models or []),
+                    "enabled": bool(acc.status == "active" and policy_ok),
+                    "entitled": (kh.get("state_class") not in ("DENIED", "INVALID_KEY", "EXHAUSTED")) if kh else bool(policy_ok),
+                    "healthy": (kh.get("status") == "healthy") if kh else bool(acc_active),
+                    "policy_reason": None if policy_ok else policy_reason,
+                    "mesh_state": kh.get("state_class") if kh else ("DISABLED" if not policy_ok else "ACTIVE"),
+                })
+                if not policy_ok:
+                    continue
                 is_google_acc = is_google_provider_context(
                     getattr(acc, "protocol", None),
                     acc.provider,
@@ -302,6 +416,8 @@ class ModelRegistry:
                         mid = normalize_google_model_id(mid)
                         if not is_relevant_google_model(mid):
                             continue
+                    if not is_chat_routable_model(mid):
+                        continue
                     m_active = acc_active and (getattr(m, "status", "active") == "active")
                     if m_active:
                         sub_account_models.add(mid)
@@ -311,17 +427,17 @@ class ModelRegistry:
                     custom_account_items.append({
                         "id": mid,
                         "provider": acc.provider,
+                        "contour": acc_contour,
                         "connected": m_active,
                         "description": f"{acc.alias or acc.provider} ({proto_label}): {mid}"
                     })
         except Exception:
             pass
+        self._provider_status_rows = status_rows
 
         known_browser_catalog = [
             ("gemini-4-hydrogen", "gemini"),
             ("gemini-4-neon", "gemini"),
-            ("gemini-4-argon", "gemini"),
-            ("gemini-4-carbon", "gemini"),
             ("gemini-3.8-flash", "gemini"),
             ("gemini-2.5-pro", "gemini"),
             ("gemini-2.5-flash", "gemini"),
@@ -406,6 +522,8 @@ class ModelRegistry:
             mid = item["id"]
             if mid in seen_ids:
                 continue
+            if item.get("provider") != "alias" and mid != "mock-test" and not is_chat_routable_model(mid):
+                continue
             seen_ids.add(mid)
 
             is_zero_hidden = bool(
@@ -419,7 +537,8 @@ class ModelRegistry:
                 id=mid,
                 object="model",
                 created=int(now),
-                owned_by=f"zero-copy-agent:{item.get('provider', 'core')}"
+                owned_by=f"zero-copy-agent:{item.get('provider', 'core')}",
+                contour=item.get("contour") or ("google:gemini-web" if item.get("provider") == "gemini" else ("local:ollama" if item.get("provider") == "ollama" else None)),
             )
 
             all_cards.append(card)
@@ -428,11 +547,13 @@ class ModelRegistry:
 
         self._cached_active_cards = active_cards
         self._cached_all_cards = all_cards
+        self._snapshot_active = tuple(active_cards)
+        self._snapshot_all = tuple(all_cards)
         self._last_refresh = now
 
         if include_inactive:
-            return all_cards
-        return active_cards
+            return list(self._snapshot_all)
+        return list(self._snapshot_active)
 
 # Global registry singleton
 model_registry = ModelRegistry()

@@ -33,3 +33,21 @@ def protect_repo_configs():
         subscriptions_path.write_bytes(sub_bytes)
     if cfg_bytes is not None and config_path.exists():
         config_path.write_bytes(cfg_bytes)
+
+
+@pytest.fixture(autouse=True, scope="session")
+def disable_tab_human_cooldown_by_default():
+    """Disables the 12-25s human-rhythm tab cooldown during pytest runs (explicitly tested in test_v13_part_a.py)."""
+    prev_min = os.environ.get("ZCA_TAB_COOLDOWN_MIN_SEC")
+    prev_max = os.environ.get("ZCA_TAB_COOLDOWN_MAX_SEC")
+    os.environ["ZCA_TAB_COOLDOWN_MIN_SEC"] = "0"
+    os.environ["ZCA_TAB_COOLDOWN_MAX_SEC"] = "0"
+    yield
+    if prev_min is None:
+        os.environ.pop("ZCA_TAB_COOLDOWN_MIN_SEC", None)
+    else:
+        os.environ["ZCA_TAB_COOLDOWN_MIN_SEC"] = prev_min
+    if prev_max is None:
+        os.environ.pop("ZCA_TAB_COOLDOWN_MAX_SEC", None)
+    else:
+        os.environ["ZCA_TAB_COOLDOWN_MAX_SEC"] = prev_max

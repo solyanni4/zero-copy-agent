@@ -3,6 +3,8 @@ Hybrid Orchestrator & Dynamic Aliases Engine for zero-copy-agent.
 Routes requests across Local GPU/Ollama, Cloud API Pools, Web Sessions,
 executes the 2-Step 'Architect' Cascade, and tracks Token Economics via SQLite WAL.
 """
+import os
+import re
 import time
 import uuid
 import asyncio
@@ -23,7 +25,14 @@ from core.activity_tracker import activity_tracker
 import json
 import httpx
 from core.mesh import mesh
-from core.config import config
+from core.config import (
+    config,
+    is_provider_enabled_by_policy,
+    assert_model_not_blocked,
+    is_model_blocked,
+    resolve_contour,
+    normalize_role_tag,
+)
 from core.providers import (
     build_httpx_client_kwargs,
     build_provider_chat_request,
@@ -38,11 +47,40 @@ from core.providers import (
 
 logger = logging.getLogger("zcao.orchestrator")
 
+def classify_task_class(task: str, explicit_task_class: Optional[str] = None) -> str:
+    """
+    Classifies task complexity for web_local / web_only routing:
+    - creative_complex: 3D, Three.js, WebGL, GLSL/shaders, Canvas/SVG graphics, rich interactive UI
+    - architecture: architecture, decomposition, refactoring, multi-module contracts
+    - routine: configs, DTO/schemas, unit tests, boilerplate, short isolated edits
+    """
+    raw = str(explicit_task_class or "auto").strip().lower()
+    if raw in ("creative_complex", "architecture", "routine", "research"):
+        return raw
+    low = re.sub(r"^\s*\[PRE_DECOMPOSED\]\s*", "", str(task or ""), flags=re.IGNORECASE).lower()
+    creative_markers = (
+        "three.js", "threejs", "webgl", "glsl", "shader", "шейдер", "3d",
+        "canvas", "svg", "animation", "анимац", "дашборд", "dashboard",
+        "визуализ", "симуляц", "аквариум", "интерактив",
+    )
+    if any(m in low for m in creative_markers):
+        return "creative_complex"
+    arch_markers = (
+        "архитектур", "спроектир", "decompose", "refactor", "рефактор",
+        "микросервис", "contract", "pipeline", "пайплайн", "система",
+    )
+    if any(m in low for m in arch_markers):
+        return "architecture"
+    return "routine"
+
+
 DEFAULT_ALIASES = {
     "tier:local-fast": "ollama/qwen2.5-coder:14b",
     "tier:coding-top": "gemini-4-neon",
     "tier:reasoning-top": "gemini-4-neon",
     "tier:architect": "cascade:architect",
+    "zca/fast": "ollama/qwen2.5-coder:14b",
+    "zca/deep": "gemini-4-neon",
 }
 
 VERTICAL_MODEL_GRADATION: List[str] = [
@@ -178,7 +216,8 @@ class HybridOrchestrator:
             elif detected == "chatgpt":
                 candidates.append("openai")
         for cand in candidates:
-            pool = mesh._pools.get(cand.lower(), [])
+            pool_name = mesh._resolve_pool_name(cand) if hasattr(mesh, "_resolve_pool_name") else cand.lower()
+            pool = mesh._pools.get(pool_name, [])
             if pool and any(s.is_healthy(target) if callable(getattr(s, "is_healthy", None)) else getattr(s, "is_healthy", True) for s in pool):
                 low_model = (target or "").strip().lower()
                 matched_state = next(
@@ -190,7 +229,7 @@ class HybridOrchestrator:
                     ),
                     None,
                 )
-                return cand, matched_state, True
+                return pool_name, matched_state, True
         return detected, None, False
 
     @staticmethod
@@ -224,8 +263,9 @@ class HybridOrchestrator:
             if p and p not in candidates:
                 candidates.append(p)
         for cand in candidates:
-            if mesh._pools.get(cand.lower()):
-                return cand
+            pool_name = mesh._resolve_pool_name(cand) if hasattr(mesh, "_resolve_pool_name") else cand.lower()
+            if mesh._pools.get(pool_name):
+                return pool_name
         return None
 
     def _is_auto_routing_mode(self) -> bool:
@@ -293,7 +333,8 @@ class HybridOrchestrator:
                 return cand, "web"
 
         try:
-            ollama_models = await self.ollama.list_models()
+            from core.drivers.ollama import is_embedding_model
+            ollama_models = [m for m in (await self.ollama.list_models()) if not is_embedding_model(m)]
         except Exception:
             ollama_models = []
         if ollama_models:
@@ -616,8 +657,16 @@ class HybridOrchestrator:
         req_id: str = "",
     ) -> str:
         """Routes prompt to official or custom cloud API via QuotaMesh with automatic failover on 429/5xx."""
-        pool = mesh._pools.get(provider.lower(), [])
-        max_attempts = max(1, len(pool))
+        pool = mesh._pools.get(mesh._resolve_pool_name(provider) if hasattr(mesh, "_resolve_pool_name") else provider.lower(), [])
+        cfg_limit = getattr(getattr(self, "config", None), "max_api_key_attempts", None)
+        env_limit = os.getenv("ZCA_MAX_API_KEY_ATTEMPTS")
+        if env_limit is not None:
+            max_cfg_keys = max(1, int(env_limit))
+        elif cfg_limit is not None:
+            max_cfg_keys = max(1, int(cfg_limit))
+        else:
+            max_cfg_keys = max(6, len(pool))
+        max_attempts = max(1, min(max_cfg_keys, len(pool)))
         last_error = None
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
@@ -699,7 +748,7 @@ class HybridOrchestrator:
                             if tcs:
                                 self._store_tool_calls(req_id, tcs)
                             return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and "text" in p)
-                    elif resp.status_code in (429, 500, 502, 503, 504):
+                    elif resp.status_code in (400, 429, 500, 502, 503, 504):
                         mesh.record_failure(
                             provider,
                             key,
@@ -709,6 +758,14 @@ class HybridOrchestrator:
                             headers=dict(resp.headers),
                         )
                         last_error = f"HTTP {resp.status_code}: {resp.text[:200]}"
+                        if resp.status_code == 429 and state is not None and hasattr(state, "zero_quota_models"):
+                            if model_id.strip().lower() in getattr(state, "zero_quota_models", set()):
+                                # Cache 0/0 Free Tier across sibling keys in this pool to avoid 6x wasted retries
+                                for sib in pool:
+                                    if hasattr(sib, "mark_zero_quota"):
+                                        sib.mark_zero_quota(model_id, detail="0/0 Free Tier (cached across pool)")
+                                logger.warning(f"[Orchestrator] {provider}/{model_id} returned 0/0 Free Tier; skipping remaining API keys.")
+                                break
                         logger.warning(f"[Orchestrator] Key failure for {provider}/{model_id} ({resp.status_code}). Failing over...")
                         continue
                     else:
@@ -746,8 +803,16 @@ class HybridOrchestrator:
         max_tokens: Optional[int] = None,
     ) -> AsyncGenerator[Any, None]:
         """Streams response from cloud API provider (openai_compatible, anthropic, gemini) with key failover."""
-        pool = mesh._pools.get(provider.lower(), [])
-        max_attempts = max(1, len(pool))
+        pool = mesh._pools.get(mesh._resolve_pool_name(provider) if hasattr(mesh, "_resolve_pool_name") else provider.lower(), [])
+        cfg_limit = getattr(getattr(self, "config", None), "max_api_key_attempts", None)
+        env_limit = os.getenv("ZCA_MAX_API_KEY_ATTEMPTS")
+        if env_limit is not None:
+            max_cfg_keys = max(1, int(env_limit))
+        elif cfg_limit is not None:
+            max_cfg_keys = max(1, int(cfg_limit))
+        else:
+            max_cfg_keys = max(6, len(pool))
+        max_attempts = max(1, min(max_cfg_keys, len(pool)))
         last_error = None
         timeout = httpx.Timeout(connect=10.0, read=300.0, write=30.0, pool=10.0)
 
@@ -993,63 +1058,87 @@ class HybridOrchestrator:
         """
         # Check and update aliases dynamically if ollama has coder models
         try:
-            ollama_models = await self.ollama.list_models()
+            from core.drivers.ollama import is_embedding_model
+            raw_ollama = await self.ollama.list_models()
+            ollama_models = [m for m in raw_ollama if not is_embedding_model(m)]
             for m in ollama_models:
                 if "qwen2.5-coder:14b" in m:
                     self.aliases["tier:local-fast"] = f"ollama/{m}"
                 elif "qwen2.5-coder" in m and "tier:local-fast" not in self.aliases:
                     self.aliases["tier:local-fast"] = f"ollama/{m}"
 
-            # Auto-sync discovered models to subscriptions
+            # Auto-sync discovered models to subscriptions (chat/code only; embeddings stay out of chat pool)
             if len(ollama_models) > 0:
                 config_healer.sync_discovered_models("ollama", ollama_models)
         except Exception as e:
             logger.debug(f"[Orchestrator] Ollama discovery error: {e}")
 
-        # Check remote models discovery for active API accounts across all 3 protocols (parallel + 20s TTL cache)
+        # Check remote models discovery for active API accounts permitted by ExecutionPolicy (15-60m TTL, single-flight)
+        from core.config import is_provider_enabled_by_policy
+        eff_policy = getattr(config, "execution", None)
+        cloud_ttl_s = float(os.getenv("ZCA_CLOUD_DISCOVERY_TTL_S", "1800"))
         now_disc = time.time()
-        should_probe_remote = force or (now_disc - getattr(self, "_last_discovery", 0.0)) >= 20.0
+        should_probe_remote = force or (now_disc - getattr(self, "_last_discovery", 0.0)) >= cloud_ttl_s
         if should_probe_remote:
-            try:
-                cfg, _ = config_healer.load_or_create()
-                probe_targets = []
-                for acc in cfg.accounts:
-                    if acc.auth_type == "api_key" and acc.status == "active" and acc.api_key:
-                        b_url = acc.base_url
-                        if not b_url:
-                            preset = get_preset(acc.provider)
-                            if preset:
-                                b_url = preset.get("base_url")
-                        acc_proto = normalize_protocol(getattr(acc, "protocol", None), provider=acc.provider, base_url=b_url)
-                        acc_proxy = getattr(acc, "proxy", "auto") or "auto"
-                        if b_url or acc_proto in ("anthropic", "gemini"):
-                            effective_url = b_url or normalize_base_url(None, protocol=acc_proto, provider=acc.provider)
-                            probe_targets.append((acc, acc_proto, acc_proxy, effective_url))
-
-                if probe_targets:
-                    results = await asyncio.gather(
-                        *[
-                            discover_remote_models(
-                                effective_url,
-                                acc.api_key,
-                                protocol=acc_proto,
-                                proxy=acc_proxy,
+            disc_lock = getattr(self, "_discovery_lock", None)
+            if disc_lock is None:
+                disc_lock = asyncio.Lock()
+                self._discovery_lock = disc_lock
+            async with disc_lock:
+                if force or (time.time() - getattr(self, "_last_discovery", 0.0)) >= cloud_ttl_s:
+                    try:
+                        cfg, _ = config_healer.load_or_create()
+                        probe_targets = []
+                        for acc in cfg.accounts:
+                            if acc.auth_type != "api_key" or acc.status != "active" or not acc.api_key:
+                                continue
+                            if getattr(acc, "enabled", True) is False:
+                                continue
+                            b_url = acc.base_url
+                            if not b_url:
+                                preset = get_preset(acc.provider)
+                                if preset:
+                                    b_url = preset.get("base_url")
+                            acc_proto = normalize_protocol(getattr(acc, "protocol", None), provider=acc.provider, base_url=b_url)
+                            allowed, _ = is_provider_enabled_by_policy(
                                 provider=acc.provider,
+                                auth_type=acc.auth_type,
+                                protocol=acc_proto,
+                                base_url=b_url,
+                                policy=eff_policy,
+                                account_enabled=getattr(acc, "enabled", True),
                             )
-                            for acc, acc_proto, acc_proxy, effective_url in probe_targets
-                        ],
-                        return_exceptions=True,
-                    )
-                    for (acc, acc_proto, _, effective_url), discovered in zip(probe_targets, results):
-                        if isinstance(discovered, Exception) or not discovered:
-                            continue
-                        if is_google_provider_context(acc_proto, acc.provider, effective_url):
-                            discovered = filter_google_models(discovered)
-                        if discovered:
-                            config_healer.sync_discovered_models(acc.provider, discovered, account_id=acc.id)
-                self._last_discovery = time.time()
-            except Exception as disc_err:
-                logger.debug(f"[Orchestrator] Remote API model discovery warning: {disc_err}")
+                            if not allowed:
+                                continue
+                            acc_proxy = getattr(acc, "proxy", "auto") or "auto"
+                            if b_url or acc_proto in ("anthropic", "gemini"):
+                                effective_url = b_url or normalize_base_url(None, protocol=acc_proto, provider=acc.provider)
+                                probe_targets.append((acc, acc_proto, acc_proxy, effective_url))
+
+                        if probe_targets:
+                            results = await asyncio.gather(
+                                *[
+                                    discover_remote_models(
+                                        effective_url,
+                                        acc.api_key,
+                                        protocol=acc_proto,
+                                        proxy=acc_proxy,
+                                        provider=acc.provider,
+                                    )
+                                    for acc, acc_proto, acc_proxy, effective_url in probe_targets
+                                ],
+                                return_exceptions=True,
+                            )
+                            for (acc, acc_proto, _, effective_url), discovered in zip(probe_targets, results):
+                                if isinstance(discovered, Exception) or not discovered:
+                                    continue
+                                if is_google_provider_context(acc_proto, acc.provider, effective_url):
+                                    discovered = filter_google_models(discovered)
+                                if discovered:
+                                    config_healer.sync_discovered_models(acc.provider, discovered, account_id=acc.id)
+                        self._last_discovery = time.time()
+                    except Exception as disc_err:
+                        logger.debug(f"[Orchestrator] Remote API model discovery warning: {disc_err}")
 
         # Fetch models filtered by live provider connectivity
         cards = await model_registry.get_models(
@@ -1078,6 +1167,8 @@ class HybridOrchestrator:
         """Normalizes browser/Chrome Bridge provider name (e.g. 'gemini' -> 'google')."""
         p = (provider_hint or "").strip().lower()
         low = (target or "").strip().lower()
+        if p in ("aistudio-web", "aistudio", "aistudio_web"):
+            return "gemini-web"
         if p == "gemini" or (not p and "gemini" in low):
             return "google"
         if p:
@@ -1148,6 +1239,18 @@ class HybridOrchestrator:
             cleaned.append(item)
         return cleaned
 
+    @staticmethod
+    async def _invoke_supported(fn, *args, **kwargs):
+        """Calls async fn passing only keyword args accepted by its signature (safe for test mocks)."""
+        import inspect
+        try:
+            sig = inspect.signature(fn)
+            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+            filtered_kw = kwargs if has_varkw else {k: v for k, v in kwargs.items() if k in sig.parameters}
+        except Exception:
+            filtered_kw = {}
+        return await fn(*args, **filtered_kw)
+
     async def query(
         self,
         prompt: str,
@@ -1158,10 +1261,18 @@ class HybridOrchestrator:
         tools: Optional[List[Dict[str, Any]]] = None,
         tool_choice: Optional[Any] = None,
         max_tokens: Optional[int] = None,
+        channel: Optional[str] = None,
+        system_instructions: Optional[str] = None,
+        structured_output: bool = False,
+        thinking_level: Optional[str] = None,
+        fallback_models: Optional[List[str]] = None,
+        role_tag: Optional[str] = None,
     ) -> str:
         """Routes non-streaming query to target provider or cascade pipeline with metric and activity logging."""
+        assert_model_not_blocked(model_id)
         start_time = time.time()
         eff_req_id = req_id or f"orch-{uuid.uuid4().hex[:8]}"
+        eff_role_tag = normalize_role_tag(role_tag, stage=req_id or "orchestrator.query")
         if not activity_tracker.is_request_active(eff_req_id):
             activity_tracker.log_event(
                 req_id=eff_req_id,
@@ -1169,6 +1280,7 @@ class HybridOrchestrator:
                 source="API",
                 action="orchestrator.query",
                 requested_model=model_id,
+                role_tag=eff_role_tag,
             )
 
         # 1. DLP Sanitization (Security Shield)
@@ -1192,6 +1304,49 @@ class HybridOrchestrator:
             orig_p_tokens = len(prompt) // 4
             p_tokens = orig_p_tokens
 
+        # 2b. Optional Prompt Translation (strictly behind config.prompt_translation.enabled=false flag)
+        translation_meta: Optional[Dict[str, Any]] = None
+        pt_cfg = getattr(config, "prompt_translation", None)
+        if pt_cfg is not None and bool(getattr(pt_cfg, "enabled", False)):
+            from core.prompt_translator import maybe_translate_prompt
+
+            async def _translate_via_local(protected_txt: str) -> str:
+                ol_drv = getattr(self, "ollama", None)
+                pt_model = getattr(pt_cfg, "model", None) or "qwen2.5-coder:14b"
+                if ol_drv is not None and hasattr(ol_drv, "send_prompt"):
+                    sys_tr = (
+                        "Translate Russian prose into clear, concise English engineering instructions. "
+                        "Keep ALL placeholders like __ZCA_PROT_0001__ verbatim without altering or removing any of them."
+                    )
+                    return await ol_drv.send_prompt(
+                        protected_txt,
+                        model=pt_model,
+                        system_prompt=sys_tr,
+                        stage="prompt_translation",
+                    )
+                return ""
+
+            pt_res = await maybe_translate_prompt(
+                compressed_prompt,
+                cfg=pt_cfg,
+                translator_fn=_translate_via_local,
+            )
+            if pt_res.translated:
+                compressed_prompt = pt_res.text
+                translation_meta = {
+                    "translated": True,
+                    "original_chars": len(pt_res.original_text),
+                    "translated_chars": len(pt_res.text),
+                    "protected_count": pt_res.protected_count,
+                    "original_preview": pt_res.original_text[:300],
+                }
+                analytics.record_event(
+                    req_id or eff_req_id,
+                    "prompt_translated",
+                    model_id,
+                    f"Translated prompt {len(pt_res.original_text)} -> {len(pt_res.text)} chars (protected={pt_res.protected_count})",
+                )
+
         # Target resolution based on operational mode (bypass cascade when tools are supplied)
         has_tools = bool(tools) or tool_choice is not None
         eff_inject_signature = inject_signature and not has_tools
@@ -1200,11 +1355,15 @@ class HybridOrchestrator:
         route_prov = None
         route_model = target
         route_chan = None
+        route_contour: Optional[str] = None
+        selection_reason: Optional[str] = None
+        fallback_reason: Optional[str] = None
+        downgraded = False
 
         try:
             activity_tracker.log_event(
                 req_id=eff_req_id, status="started", requested_model=model_id,
-                stage="privacy", stage_state="active",
+                stage="privacy", stage_state="active", role_tag=eff_role_tag,
             )
             # Air-Gapped Enforcement
             if self.air_gapped:
@@ -1228,9 +1387,11 @@ class HybridOrchestrator:
             # 3. Cascade 'Architect' Mode (only when no IDE tools/tool_choice supplied)
             if target == "cascade:architect" and not has_tools:
                 route_prov, route_model, route_chan = "cascade", "cascade:architect", self._resolve_cascade_channel()
+                route_contour = "google:gemini-web" if route_chan == "Chrome Bridge" else "google:api"
                 activity_tracker.log_event(
                     req_id=eff_req_id, status="started", requested_model=model_id,
                     actual_model=route_model, provider=route_prov, channel=route_chan,
+                    contour=route_contour, role_tag=eff_role_tag,
                 )
                 if req_id:
                     analytics.record_event(req_id, "cascade_start", target, "Executing 2-Step Architect Cascade")
@@ -1241,9 +1402,11 @@ class HybridOrchestrator:
                 route_prov = self._resolve_api_provider_label(provider, target, state=key_state)
                 route_model = target
                 route_chan = "API"
+                route_contour = resolve_contour(provider=provider, channel="API", auth_type="api_key", account_id=route_prov)
                 activity_tracker.log_event(
                     req_id=eff_req_id, status="started", requested_model=model_id,
                     actual_model=route_model, provider=route_prov, channel=route_chan,
+                    contour=route_contour, role_tag=eff_role_tag,
                 )
                 if req_id:
                     analytics.record_event(req_id, "api_mesh_routing", target, f"Routing via {provider} API pool")
@@ -1264,36 +1427,53 @@ class HybridOrchestrator:
                     else:
                         content = resp
                     routed = target
+                    selection_reason = f"Штатный выбор API-пула ({route_prov}) для '{target}'"
                 except Exception as api_err:
                     # Level 1 (Horizontal): try same model via Web Cookies / Chrome Bridge if no tools
                     web_res = None
+                    web_err_msg = None
                     if not has_tools and self._has_healthy_web_for_model(target, provider):
                         try:
                             web_res = await self._try_same_model_web_query(
                                 target, provider, compressed_prompt, sanitized_messages, eff_inject_signature
                             )
                         except Exception as web_err:
+                            web_err_msg = str(web_err)
                             logger.warning(f"[Orchestrator] Level-1 Web failover error for '{target}': {web_err}")
                     if web_res is not None:
                         content, route_prov, route_model, route_chan = web_res
+                        route_contour = resolve_contour(provider=route_prov, channel=route_chan)
                         routed = route_model
+                        fallback_reason = f"API '{target}' ({provider}) отказал ({api_err}) -> горизонтальный фоллбэк на {route_chan}"
+                        selection_reason = fallback_reason
                     elif self._is_auto_routing_mode():
                         # Level 2 (Vertical): step down VERTICAL_MODEL_GRADATION -> Ollama
                         next_cand = await self._find_next_vertical_candidate(target, has_tools=has_tools)
                         if next_cand is None:
                             raise api_err
                         cand_model, cand_kind = next_cand
-                        logger.warning(f"[Orchestrator] Level-2 vertical gradation: {target} -> {cand_model} ({cand_kind}) after: {api_err}")
+                        fallback_reason = (
+                            f"API '{target}' отказал ({api_err})"
+                            + (f"; Web-фоллбэк: {web_err_msg}" if web_err_msg else "")
+                            + f" -> вертикальный переход на '{cand_model}' ({cand_kind})"
+                        )
+                        selection_reason = fallback_reason
+                        downgraded = True
+                        logger.warning(f"[Orchestrator] {fallback_reason}")
                         content, route_prov, route_model, route_chan = await self._execute_vertical_fallback_query(
                             cand_model, cand_kind, compressed_prompt, sanitized_messages,
                             tools, tool_choice, max_tokens, eff_req_id, eff_inject_signature,
                         )
+                        route_contour = resolve_contour(provider=route_prov, channel=route_chan)
                         routed = route_model
                     else:
                         raise api_err
             # 5. Ollama Local Model (uses native /api/chat when messages or tools are provided)
-            elif target.startswith("ollama/") or (target in await self.ollama.list_models()):
-                if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+            elif is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=config.execution)[0] and (
+                target.startswith("ollama/") or (target in await self.ollama.list_models())
+            ):
+                _ol_prof = str(getattr(getattr(getattr(config, "execution", None), "profile", None), "value", getattr(getattr(config, "execution", None), "profile", "web_only"))).lower()
+                if _ol_prof != "web_only" and getattr(getattr(config, "policies", None), "auto_launch_ollama", False):
                     try:
                         if not await self.ollama.is_authenticated():
                             from core.ollama_launcher import ollama_launcher
@@ -1301,24 +1481,34 @@ class HybridOrchestrator:
                     except Exception:
                         pass
                 clean_ollama = target[len("ollama/"):] if target.startswith("ollama/") else target
-                route_prov, route_model, route_chan = "ollama", clean_ollama, "Local GPU"
+                route_prov, route_model, route_chan, route_contour = "ollama", clean_ollama, "Local GPU", "local:ollama"
                 activity_tracker.log_event(
                     req_id=eff_req_id, status="started", requested_model=model_id,
                     actual_model=route_model, provider=route_prov, channel=route_chan,
+                    contour=route_contour, role_tag=eff_role_tag,
                 )
                 try:
                     if has_tools or (sanitized_messages and len(sanitized_messages) > 1):
                         chat_msgs = sanitized_messages or [{"role": "user", "content": compressed_prompt}]
-                        resp, ol_tcs = await self.ollama.send_chat(
+                        resp, ol_tcs = await self._invoke_supported(
+                            self.ollama.send_chat,
                             chat_msgs,
                             model=target,
                             tools=tools,
                             tool_choice=tool_choice,
+                            stage=req_id or "local_gpu_chat",
+                            role_tag=eff_role_tag,
                         )
                         if ol_tcs:
                             self._store_tool_calls(eff_req_id, ol_tcs)
                     else:
-                        resp = await self.ollama.send_prompt(compressed_prompt, model=target)
+                        resp = await self._invoke_supported(
+                            self.ollama.send_prompt,
+                            compressed_prompt,
+                            model=target,
+                            stage=req_id or "local_gpu",
+                            role_tag=eff_role_tag,
+                        )
                 except Exception as e:
                     logger.error(f"[Orchestrator] Ollama error for '{target}': {e}")
                     raise RuntimeError(f"Ошибка локальной модели Ollama '{target}': {e}") from e
@@ -1336,10 +1526,11 @@ class HybridOrchestrator:
                         f"подключите API-провайдер в QuotaMesh или локальную модель Ollama с поддержкой tools."
                     )
                 from core.drivers.gemini_web_cookies import gemini_web_cookies_pool, GeminiWebCookiesError
-                route_prov, route_model, route_chan = "gemini-web", target, "Web Cookies"
+                route_prov, route_model, route_chan, route_contour = "gemini-web", target, "Web Cookies", "google:gemini-web"
                 activity_tracker.log_event(
                     req_id=eff_req_id, status="started", requested_model=model_id,
                     actual_model=route_model, provider=route_prov, channel=route_chan,
+                    contour=route_contour, role_tag=eff_role_tag,
                 )
                 driver = gemini_web_cookies_pool.get_driver(
                     account_id=gemini_cookies_acc.id,
@@ -1368,11 +1559,19 @@ class HybridOrchestrator:
                     if not has_tools and self._has_healthy_browser_for_model(target, provider):
                         route_prov = self._resolve_chrome_bridge_provider(target, provider)
                         route_model, route_chan = target, "Chrome Bridge"
+                        route_contour = resolve_contour(provider=route_prov, channel=route_chan)
                         activity_tracker.log_event(
                             req_id=eff_req_id, status="started", requested_model=model_id,
                             actual_model=route_model, provider=route_prov, channel=route_chan,
+                            contour=route_contour, role_tag=eff_role_tag,
                         )
-                        resp = await self.browser_engine.query(compressed_prompt, target)
+                        resp = await self._invoke_supported(
+                            self.browser_engine.query,
+                            compressed_prompt,
+                            target,
+                            stage=req_id or "cdp",
+                            role_tag=eff_role_tag,
+                        )
                         content = (format_badge(target) + resp) if eff_inject_signature else resp
                         routed = target
                     elif self._is_auto_routing_mode():
@@ -1384,6 +1583,7 @@ class HybridOrchestrator:
                                 cand_model, cand_kind, compressed_prompt, sanitized_messages,
                                 tools, tool_choice, max_tokens, eff_req_id, eff_inject_signature,
                             )
+                            route_contour = resolve_contour(provider=route_prov, channel=route_chan)
                             routed = route_model
                         else:
                             raise RuntimeError(
@@ -1402,14 +1602,132 @@ class HybridOrchestrator:
                             f"подключите API-провайдер в QuotaMesh или локальную модель Ollama с поддержкой tools."
                         )
                     is_browser_ready = getattr(self.browser_engine, "is_ready", False)
-                    route_prov = self._resolve_chrome_bridge_provider(target, provider)
-                    route_model = target
-                    route_chan = "Chrome Bridge"
-                    activity_tracker.log_event(
-                        req_id=eff_req_id, status="started", requested_model=model_id,
-                        actual_model=route_model, provider=route_prov, channel=route_chan,
+                    _ai_cd = (
+                        mesh.is_channel_model_in_cooldown("aistudio-web", target)[0]
+                        if hasattr(mesh, "is_channel_model_in_cooldown")
+                        else mesh.is_channel_in_cooldown("aistudio-web")[0]
                     )
-                    resp = await self.browser_engine.query(compressed_prompt, target)
+                    use_aistudio = (
+                        (channel == "aistudio-web" or str(model_id or "").strip().lower().startswith("aistudio-web/"))
+                        and hasattr(self.browser_engine, "query_aistudio")
+                        and not _ai_cd
+                    )
+                    if use_aistudio:
+                        route_prov, route_model, route_chan, route_contour = "aistudio-web", target, "AI Studio Web", "google:aistudio"
+                        activity_tracker.log_event(
+                            req_id=eff_req_id, status="started", requested_model=model_id,
+                            actual_model=route_model, provider=route_prov, channel=route_chan,
+                            contour=route_contour, role_tag=eff_role_tag,
+                        )
+                        try:
+                            from core.drivers.aistudio import AIStudioRateLimitError
+                            resp = await self._invoke_supported(
+                                self.browser_engine.query_aistudio,
+                                compressed_prompt,
+                                target,
+                                system_instructions=system_instructions,
+                                thinking_level=thinking_level,
+                                structured_output=structured_output,
+                                fallback_models=fallback_models,
+                                stage=req_id or "aistudio_web",
+                                task_id=eff_req_id,
+                                role_tag=eff_role_tag,
+                            )
+                            from core.drivers.ollama import LocalLLMRefusalError, detect_llm_refusal
+                            ref_hit = detect_llm_refusal(resp)
+                            if ref_hit:
+                                try:
+                                    mesh.record_channel_call(
+                                        route_contour,
+                                        model=route_model,
+                                        success=False,
+                                        error=f"web_refusal: {ref_hit[:100]}",
+                                    )
+                                except Exception:
+                                    pass
+                                raise LocalLLMRefusalError(
+                                    f"Веб-модель '{route_model}' ({route_contour}) вернула отписку: {ref_hit[:140]}"
+                                )
+                        except Exception as ai_exc:
+                            from core.config import SecurityPolicyError
+                            if isinstance(ai_exc, SecurityPolicyError):
+                                raise
+                            from core.tier_policy import tier_policy, GEMINI_CHAT_COMPATIBLE_MODELS
+                            if not isinstance(ai_exc, AIStudioRateLimitError) and not hasattr(self.browser_engine, "query"):
+                                raise
+                            logger.warning(f"[Orchestrator] google:aistudio failed ({ai_exc}); failing over to google:gemini-web tab")
+                            raw_cands = [
+                                m for m in (fallback_models or []) + list(GEMINI_CHAT_COMPATIBLE_MODELS)
+                                if not is_model_blocked(m) and not tier_policy.is_deprecated_expired(m)
+                            ]
+                            raw_cands.sort(key=lambda m: 1 if tier_policy.is_deprecated_model(m) else 0)
+                            fb_model = raw_cands[0] if raw_cands else "gemini-4-neon"
+                            target = fb_model
+                            route_prov = "gemini-web"
+                            route_model, route_chan, route_contour = fb_model, "Chrome Bridge", "google:gemini-web"
+                            fallback_reason = f"google:aistudio сбой ({ai_exc}); переключение на google:gemini-web ({fb_model})"
+                            downgraded = True
+                            activity_tracker.log_event(
+                                req_id=eff_req_id, status="started", requested_model=model_id,
+                                actual_model=route_model, provider=route_prov, channel=route_chan,
+                                contour=route_contour, role_tag=eff_role_tag,
+                                detail=fallback_reason,
+                            )
+                            resp = await self._invoke_supported(
+                                self.browser_engine.query,
+                                compressed_prompt,
+                                fb_model,
+                                stage=req_id or "cdp",
+                                role_tag=eff_role_tag,
+                            )
+                            from core.drivers.ollama import LocalLLMRefusalError, detect_llm_refusal
+                            ref_hit = detect_llm_refusal(resp)
+                            if ref_hit:
+                                try:
+                                    mesh.record_channel_call(
+                                        route_contour,
+                                        model=route_model,
+                                        success=False,
+                                        error=f"web_refusal: {ref_hit[:100]}",
+                                    )
+                                except Exception:
+                                    pass
+                                raise LocalLLMRefusalError(
+                                    f"Веб-модель '{route_model}' ({route_contour}) вернула отписку: {ref_hit[:140]}"
+                                )
+                    else:
+                        route_prov = self._resolve_chrome_bridge_provider(target, provider)
+                        route_model = target
+                        route_chan = "Chrome Bridge"
+                        safe_prov = "gemini-web" if route_prov in ("aistudio-web", "aistudio", "aistudio_web") else route_prov
+                        route_contour = resolve_contour(provider=safe_prov, channel=route_chan)
+                        activity_tracker.log_event(
+                            req_id=eff_req_id, status="started", requested_model=model_id,
+                            actual_model=route_model, provider=route_prov, channel=route_chan,
+                            contour=route_contour, role_tag=eff_role_tag,
+                        )
+                        resp = await self._invoke_supported(
+                            self.browser_engine.query,
+                            compressed_prompt,
+                            target,
+                            stage=req_id or "cdp",
+                            role_tag=eff_role_tag,
+                        )
+                        from core.drivers.ollama import LocalLLMRefusalError, detect_llm_refusal
+                        ref_hit = detect_llm_refusal(resp)
+                        if ref_hit:
+                            try:
+                                mesh.record_channel_call(
+                                    route_contour,
+                                    model=route_model,
+                                    success=False,
+                                    error=f"web_refusal: {ref_hit[:100]}",
+                                )
+                            except Exception:
+                                pass
+                            raise LocalLLMRefusalError(
+                                f"Веб-модель '{route_model}' ({route_contour}) вернула отписку: {ref_hit[:140]}"
+                            )
                     if eff_inject_signature:
                         if not is_browser_ready and target != "mock-test":
                             badge = format_badge("mock-test", role="Демо-симулятор (Сессия не подключена)")
@@ -1427,6 +1745,8 @@ class HybridOrchestrator:
                 actual_model=route_model,
                 provider=route_prov,
                 channel=route_chan,
+                contour=route_contour,
+                role_tag=eff_role_tag,
                 error=str(err),
             )
             raise
@@ -1446,6 +1766,26 @@ class HybridOrchestrator:
 
         duration = time.time() - start_time
         c_tokens = len(final_content) // 4
+        if not selection_reason:
+            selection_reason = f"Штатный маршрут через {route_contour or route_chan or 'router'} ({route_prov or 'auto'}) для '{route_model}'"
+        self._last_route_meta = {
+            "requested_model": model_id,
+            "actual_model": route_model,
+            "provider": route_prov,
+            "channel": route_chan,
+            "contour": route_contour,
+            "role_tag": eff_role_tag,
+            "selection_reason": selection_reason,
+            "fallback_reason": fallback_reason,
+            "downgraded": downgraded,
+            "duration_ms": max(1, int(duration * 1000)),
+        }
+        if translation_meta is not None:
+            self._last_route_meta["prompt_translation"] = translation_meta
+        logger.info(
+            f"[Router] requested={model_id} actual={route_model} contour={route_contour} role={eff_role_tag or '-'} channel={route_chan} "
+            f"downgraded={downgraded} reason={fallback_reason or selection_reason}"
+        )
         if req_id:
             analytics.record_completion(req_id, model_id, routed, p_tokens, c_tokens, duration, raw_prompt_tokens=orig_p_tokens)
 
@@ -1456,8 +1796,14 @@ class HybridOrchestrator:
             actual_model=route_model,
             provider=route_prov,
             channel=route_chan,
+            contour=route_contour,
+            role_tag=eff_role_tag,
             stage="target",
             stage_state="ok",
+            detail=fallback_reason or selection_reason,
+            selection_reason=selection_reason,
+            fallback_reason=fallback_reason,
+            downgraded=downgraded,
             prompt_tokens=p_tokens,
             completion_tokens=c_tokens,
             tokens_saved=max(0, orig_p_tokens - p_tokens),
@@ -1477,6 +1823,7 @@ class HybridOrchestrator:
         max_tokens: Optional[int] = None,
     ) -> AsyncGenerator[Any, None]:
         """Routes streaming query to target provider or cascade pipeline with metric and activity logging."""
+        assert_model_not_blocked(model_id)
         start_time = time.time()
         eff_req_id = req_id or f"orch-{uuid.uuid4().hex[:8]}"
         if not activity_tracker.is_request_active(eff_req_id):
@@ -1509,6 +1856,49 @@ class HybridOrchestrator:
             orig_p_tokens = len(prompt) // 4
             p_tokens = orig_p_tokens
 
+        # 2b. Optional Prompt Translation (strictly behind config.prompt_translation.enabled=false flag)
+        translation_meta: Optional[Dict[str, Any]] = None
+        pt_cfg = getattr(config, "prompt_translation", None)
+        if pt_cfg is not None and bool(getattr(pt_cfg, "enabled", False)):
+            from core.prompt_translator import maybe_translate_prompt
+
+            async def _translate_via_local(protected_txt: str) -> str:
+                ol_drv = getattr(self, "ollama", None)
+                pt_model = getattr(pt_cfg, "model", None) or "qwen2.5-coder:14b"
+                if ol_drv is not None and hasattr(ol_drv, "send_prompt"):
+                    sys_tr = (
+                        "Translate Russian prose into clear, concise English engineering instructions. "
+                        "Keep ALL placeholders like __ZCA_PROT_0001__ verbatim without altering or removing any of them."
+                    )
+                    return await ol_drv.send_prompt(
+                        protected_txt,
+                        model=pt_model,
+                        system_prompt=sys_tr,
+                        stage="prompt_translation",
+                    )
+                return ""
+
+            pt_res = await maybe_translate_prompt(
+                compressed_prompt,
+                cfg=pt_cfg,
+                translator_fn=_translate_via_local,
+            )
+            if pt_res.translated:
+                compressed_prompt = pt_res.text
+                translation_meta = {
+                    "translated": True,
+                    "original_chars": len(pt_res.original_text),
+                    "translated_chars": len(pt_res.text),
+                    "protected_count": pt_res.protected_count,
+                    "original_preview": pt_res.original_text[:300],
+                }
+                analytics.record_event(
+                    req_id or eff_req_id,
+                    "prompt_translated",
+                    model_id,
+                    f"Translated prompt {len(pt_res.original_text)} -> {len(pt_res.text)} chars (protected={pt_res.protected_count})",
+                )
+
         # Target resolution based on operational mode (bypass cascade when tools are supplied)
         has_tools = bool(tools) or tool_choice is not None
         eff_inject_signature = inject_signature and not has_tools
@@ -1520,6 +1910,9 @@ class HybridOrchestrator:
         route_prov = None
         route_model = target
         route_chan = None
+        selection_reason: Optional[str] = None
+        fallback_reason: Optional[str] = None
+        downgraded = False
         first_token_logged = False
         first_token_ms: Optional[float] = None
 
@@ -1567,8 +1960,11 @@ class HybridOrchestrator:
                 route_prov = self._resolve_api_provider_label(provider, target, state=key_state)
                 route_model = target
                 route_chan = "API"
-            elif target.startswith("ollama/") or (target in await self.ollama.list_models()):
-                if getattr(getattr(config, "policies", None), "auto_launch_ollama", True):
+            elif is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=config.execution)[0] and (
+                target.startswith("ollama/") or (target in await self.ollama.list_models())
+            ):
+                _ol_prof = str(getattr(getattr(getattr(config, "execution", None), "profile", None), "value", getattr(getattr(config, "execution", None), "profile", "web_only"))).lower()
+                if _ol_prof != "web_only" and getattr(getattr(config, "policies", None), "auto_launch_ollama", False):
                     try:
                         if not await self.ollama.is_authenticated():
                             from core.ollama_launcher import ollama_launcher
@@ -1950,6 +2346,416 @@ class HybridOrchestrator:
             f"Нет доступного API-ключа или активной веб-сессии для модели '{model_id}' (провайдер: '{provider or 'unknown'}')."
         )
 
+    async def get_available_models(self) -> set[str]:
+        """Returns set of model IDs currently backed by active API keys, web sessions, or running Ollama."""
+        available: set[str] = set()
+        eff_policy = getattr(self, "execution_policy", None) or getattr(config, "execution", None)
+        local_allowed, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=eff_policy)
+        try:
+            cfg, _ = config_healer.load_or_create()
+            for acc in cfg.accounts:
+                if acc.status != "active":
+                    continue
+                if acc.provider == "ollama" and not local_allowed:
+                    continue
+                if acc.auth_type == "api_key" and not (acc.api_key and str(acc.api_key).strip()):
+                    continue
+                if acc.auth_type == "gemini_web_cookies" and not (getattr(acc, "secure_1psid", None) and str(acc.secure_1psid).strip()):
+                    continue
+                for m in acc.models:
+                    if getattr(m, "status", "active") == "active" and m.id:
+                        available.add(m.id)
+                        available.add(m.id.lower())
+                        if acc.provider == "ollama" and not m.id.startswith("ollama/"):
+                            available.add(f"ollama/{m.id}")
+        except Exception as exc:
+            logger.debug(f"[Orchestrator] get_available_models config check note: {exc}")
+
+        if local_allowed:
+            try:
+                from core.drivers.ollama import is_embedding_model
+                ollama_models = await self.ollama.list_models()
+                for m in ollama_models:
+                    if m and not is_embedding_model(m):
+                        available.add(m)
+                        available.add(m.lower())
+                        available.add(f"ollama/{m}")
+                        available.add(f"ollama/{m.lower()}")
+            except Exception:
+                pass
+
+        return available
+
+    async def query_three_tier_cascade(
+        self,
+        prompt: str,
+        req_id: str = "",
+        preferred_local_model: Optional[str] = None,
+        task_class: Optional[str] = None,
+        role_tag: Optional[str] = None,
+        allow_ollama_fallback: bool = True,
+    ) -> Tuple[str, str]:
+        """
+        Resilient 3-tier default cascade:
+        1) Tier 1 (Web-first): gemini-4-neon via CDP Browser Bridge (auto-launching isolated Chrome if needed).
+        2) Tier 2 (API pool): vertical model gradation across valid API keys (gemini-3-flash-preview, gemini-4-*, skipping 0/0 Free Tier).
+        3) Tier 3 (Local GPU fallback): Ollama qwen2.5-coder:14b primary (deepseek-r1:14b only when explicitly requested).
+        """
+        last_error: Optional[Exception] = None
+        attempts_reasons: List[str] = []
+        from core.tier_policy import tier_policy
+        from core.drivers.ollama import LocalLLMRefusalError
+        web_tier_model = "gemini-4-neon"
+        eff_role_tag = normalize_role_tag(role_tag, stage=req_id or "cascade")
+
+        eff_policy = getattr(self, "execution_policy", None) or getattr(config, "execution", None)
+        eff_prof = getattr(eff_policy, "profile", "web_local") if eff_policy is not None else "web_local"
+        eff_prof_str = getattr(eff_prof, "value", str(eff_prof)).lower()
+        cross_fb = bool(getattr(eff_policy, "cross_provider_fallback", False)) if eff_policy is not None else False
+        allow_web_tier = (not getattr(self, "air_gapped", False)) and (eff_prof_str != "local_only") and (getattr(self, "browser_engine", None) is not None)
+        allow_cloud_api_tier = (
+            (not getattr(self, "air_gapped", False))
+            and (eff_prof_str in ("api_mixed", "paid_escalation"))
+            and (cross_fb or not allow_web_tier)
+        )
+
+        # Tier 1: Web-first (gemini-4-neon via CDP Browser Bridge)
+        if allow_web_tier:
+            t1_start = time.monotonic()
+            web_acc_id = mesh.get_active_web_account("gemini") if hasattr(mesh, "get_active_web_account") else None
+            web_cd_map = getattr(self, "_web_cooldown_until", None)
+            if not isinstance(web_cd_map, dict):
+                web_cd_map = {}
+                self._web_cooldown_until = web_cd_map
+            cd_key = web_acc_id or "gemini"
+            is_local_cd = time.monotonic() < web_cd_map.get(cd_key, 0.0)
+            in_gemini_web_cd, gw_cd_reason = (
+                mesh.is_contour_in_cooldown("google:gemini-web")
+                if hasattr(mesh, "is_contour_in_cooldown")
+                else (False, None)
+            )
+            # Skip web tier immediately if web pool is in cooldown, Circuit Breaker is OPEN, or recently timed out on CDP
+            web_pool_exists = bool(getattr(mesh, "_web_pools", {}).get("gemini"))
+            gw_cb_open = False
+            gw_cb_reason = None
+            as_cb_open = False
+            if hasattr(mesh, "get_channel_health_snapshot"):
+                try:
+                    snap = mesh.get_channel_health_snapshot() or {}
+                    gw_recs = [hv for hk, hv in snap.items() if hk.startswith(("google:gemini-web", "gemini-web"))]
+                    as_recs = [hv for hk, hv in snap.items() if hk.startswith(("google:aistudio", "aistudio-web"))]
+                    gw_cb_open = bool(gw_recs) and any(h.get("cb_state") == "OPEN" for h in gw_recs) and not any(h.get("cb_state") == "CLOSED" for h in gw_recs)
+                    if gw_cb_open:
+                        gw_cb_reason = next(
+                            (h.get("cooldown_reason") or h.get("last_error") for h in gw_recs if h.get("cb_state") == "OPEN"),
+                            None,
+                        )
+                    as_cb_open = bool(as_recs) and any(h.get("cb_state") == "OPEN" for h in as_recs) and not any(h.get("cb_state") == "CLOSED" for h in as_recs)
+                except Exception:
+                    pass
+            if is_local_cd or in_gemini_web_cd or gw_cb_open or (web_pool_exists and not web_acc_id):
+                skip_detail = gw_cd_reason or gw_cb_reason or "веб-контур в кулдауне или Circuit Breaker OPEN"
+                attempts_reasons.append(f"{web_tier_model} (google:gemini-web): {skip_detail}")
+                logger.info(f"[Router] Skipping Tier 1 web '{web_tier_model}' (google:gemini-web in cooldown/OPEN: {skip_detail}).")
+            else:
+                try:
+                    if not getattr(self.browser_engine, "is_ready", False):
+                        try:
+                            from core.browser_launcher import browser_launcher
+                            if hasattr(browser_launcher, "ensure_background_running"):
+                                await browser_launcher.ensure_background_running()
+                        except Exception as launch_err:
+                            logger.debug(f"[3TierCascade] Isolated Chrome auto-launch skipped: {launch_err}")
+
+                    if getattr(self.browser_engine, "is_ready", None) is not False:
+                        cdp_timeout = float(os.getenv("ZCA_CDP_STEP_TIMEOUT_S", "55"))
+                        web_res = None
+                        actual_web_model = web_tier_model
+                        used_aistudio = False
+                        if hasattr(self.browser_engine, "query_aistudio") and not mesh.is_channel_in_cooldown("aistudio-web")[0] and not as_cb_open:
+                            try:
+                                aistudio_model = "gemini-4-neon"
+                                web_res = await asyncio.wait_for(
+                                    self._invoke_supported(
+                                        self.browser_engine.query_aistudio,
+                                        prompt,
+                                        aistudio_model,
+                                        stage=req_id or "aistudio_web",
+                                        role_tag=eff_role_tag,
+                                    ),
+                                    timeout=cdp_timeout,
+                                )
+                                actual_web_model = aistudio_model
+                                used_aistudio = True
+                            except Exception as ai_exc:
+                                logger.warning(f"[3TierCascade] google:aistudio failed ({ai_exc}); failing over to google:gemini-web tab")
+                                web_res = None
+                                used_aistudio = False
+                        if web_res is None:
+                            web_res = await asyncio.wait_for(
+                                self._invoke_supported(
+                                    self.browser_engine.query,
+                                    prompt,
+                                    web_tier_model,
+                                    stage=req_id or "cdp",
+                                    role_tag=eff_role_tag,
+                                ),
+                                timeout=cdp_timeout,
+                            )
+                            used_aistudio = False
+                        if web_res and not any(
+                            kw in str(web_res)
+                            for kw in ("[ENGINE-STANDBY]", "[STANDBY]", "Session not authenticated", "Could not locate")
+                        ):
+                            dur_ms = max(1, int((time.monotonic() - t1_start) * 1000))
+                            eff_contour = "google:aistudio" if used_aistudio else "google:gemini-web"
+                            eff_channel = "AI Studio Web" if used_aistudio else "Chrome Bridge"
+                            reason = f"Штатный Web-first выбор '{actual_web_model}' ({eff_contour})"
+                            self._last_route_meta = {
+                                "requested_model": actual_web_model,
+                                "actual_model": actual_web_model,
+                                "provider": "aistudio-web" if used_aistudio else "gemini-web",
+                                "channel": eff_channel,
+                                "contour": eff_contour,
+                                "role_tag": eff_role_tag,
+                                "selection_reason": reason,
+                                "fallback_reason": None,
+                                "downgraded": False,
+                                "duration_ms": dur_ms,
+                            }
+                            logger.info(f"[3TierCascade] actual={actual_web_model} contour={eff_contour} reason={reason}")
+                            return str(web_res), actual_web_model
+                        attempts_reasons.append(f"{web_tier_model} (google:gemini-web): вернула пустой или Standby-ответ")
+                        web_cd_map[cd_key] = time.monotonic() + 120.0
+                        if web_acc_id:
+                            mesh.record_web_failure("gemini", web_acc_id, cooldown_seconds=120.0, reason="empty_or_standby", model_id=web_tier_model)
+                        else:
+                            mesh.mark_contour_cooldown("google:gemini-web", cooldown_seconds=120.0, reason="empty_or_standby", model_id=web_tier_model)
+                            mesh.record_channel_call("google:gemini-web", model=web_tier_model, success=False, error="empty_or_standby", base_cooldown_sec=120.0, trip_immediately=True)
+                    else:
+                        attempts_reasons.append(f"{web_tier_model} (google:gemini-web): браузерная сессия не готова")
+                except Exception as web_err:
+                    dur_ms = max(1, int((time.monotonic() - t1_start) * 1000))
+                    last_error = web_err
+                    raw_msg = str(web_err).strip() or type(web_err).__name__
+                    err_label = (
+                        f"{raw_msg} (таймаут за {dur_ms}мс)"
+                        if isinstance(web_err, asyncio.TimeoutError) or "timeout" in raw_msg.lower()
+                        else f"{raw_msg} за {dur_ms}мс"
+                    )
+                    attempts_reasons.append(f"{web_tier_model} (google:gemini-web): {err_label}")
+                    logger.warning(f"[Router] Tier 1 web '{web_tier_model}' failed ({err_label}); resetting hung CDP & failing over")
+                    web_cd_map[cd_key] = time.monotonic() + 120.0
+                    if web_acc_id:
+                        mesh.record_web_failure("gemini", web_acc_id, cooldown_seconds=120.0, reason=err_label, model_id=web_tier_model)
+                    else:
+                        mesh.mark_contour_cooldown("google:gemini-web", cooldown_seconds=120.0, reason=err_label, model_id=web_tier_model)
+                        mesh.record_channel_call("google:gemini-web", model=web_tier_model, success=False, error=err_label, base_cooldown_sec=120.0, trip_immediately=True)
+                    try:
+                        from core.browser_launcher import browser_launcher
+                        if hasattr(browser_launcher, "force_reset"):
+                            await browser_launcher.force_reset()
+                    except Exception:
+                        pass
+                    if req_id:
+                        activity_tracker.log_event(
+                            req_id=req_id, status="info", requested_model=web_tier_model,
+                            stage="router", stage_state="idle",
+                            contour="google:gemini-web", role_tag=eff_role_tag,
+                            detail=f"CDP сброшен после сбоя ({err_label}), переход на следующий контур",
+                        )
+
+        # Tier 2: Dynamic API pool (only when enabled by ExecutionProfile; never triggered from web_local)
+        if allow_cloud_api_tier:
+            default_ladder = [
+                "gemini-3-flash-preview",
+                "gemini-4-neon",
+                "gemini-4-hydrogen",
+                "gemini-3.8-flash",
+            ]
+            dynamic_models: List[str] = []
+            try:
+                avail = await self.get_available_models()
+                for m_id in sorted(avail):
+                    low_m = str(m_id).lower()
+                    if low_m.startswith("ollama/") or low_m in ("gemini-advanced", "gemini-2.5-flash", "mock-test"):
+                        continue
+                    if m_id not in dynamic_models and low_m not in [d.lower() for d in dynamic_models]:
+                        dynamic_models.append(m_id)
+            except Exception:
+                pass
+            # Merge: default vertical ladder priority + any extra dynamic models from active pool
+            api_ladder: List[str] = []
+            for m in default_ladder + dynamic_models:
+                if m not in api_ladder and m.lower() not in [x.lower() for x in api_ladder]:
+                    api_ladder.append(m)
+
+            for api_model in api_ladder:
+                if hasattr(mesh, "is_model_zero_quota_everywhere") and mesh.is_model_zero_quota_everywhere(api_model):
+                    continue
+                prov = self._detect_provider(api_model)
+                if not prov:
+                    continue
+                pool = mesh._pools.get(prov.lower(), [])
+                if not pool and not mesh.get_active_key(prov):
+                    continue
+                t2_start = time.monotonic()
+                try:
+                    api_res = await self._query_api_provider(prov, api_model, prompt, req_id=req_id)
+                    if api_res:
+                        dur_ms = max(1, int((time.monotonic() - t2_start) * 1000))
+                        fb_reason = "; ".join(attempts_reasons) if attempts_reasons else None
+                        sel_reason = (
+                            f"Фоллбэк на API '{api_model}' ({prov}) после: {fb_reason}"
+                            if fb_reason
+                            else f"Штатный выбор API '{api_model}' ({prov})"
+                        )
+                        api_contour = resolve_contour(provider=prov, channel="API", auth_type="api_key")
+                        self._last_route_meta = {
+                            "requested_model": attempts_reasons[0].split(" ")[0] if attempts_reasons else api_model,
+                            "actual_model": api_model,
+                            "provider": prov,
+                            "channel": "API",
+                            "contour": api_contour,
+                            "role_tag": eff_role_tag,
+                            "selection_reason": sel_reason,
+                            "fallback_reason": fb_reason,
+                            "downgraded": bool(fb_reason),
+                            "duration_ms": dur_ms,
+                        }
+                        logger.info(f"[3TierCascade] actual={api_model} contour={api_contour} downgraded={bool(fb_reason)} reason={sel_reason}")
+                        return api_res, api_model
+                except Exception as api_err:
+                    dur_ms = max(1, int((time.monotonic() - t2_start) * 1000))
+                    last_error = api_err
+                    attempts_reasons.append(f"{api_model} ({prov}): {api_err} за {dur_ms}мс")
+                    logger.warning(f"[3TierCascade] Tier 2 API '{api_model}' exhausted/failed ({dur_ms}ms): {api_err}")
+                    continue
+
+        # Tier 3: Hardware-adaptive Local GPU fallback (Ollama) — forbidden in web_only and multi-file batches;
+        # compacts single-file prompts >8000 chars safely and allows emergency survival fallback in web_local after cloud exhaustion.
+        eff_policy = getattr(self, "execution_policy", None) or getattr(config, "execution", None)
+        eff_prof = getattr(eff_policy, "profile", "web_local") if eff_policy is not None else "web_local"
+        eff_prof_str = getattr(eff_prof, "value", str(eff_prof)).lower()
+        eff_task_class = classify_task_class(prompt, task_class)
+        prompt_str = str(prompt or "")
+        is_multi_file_batch = ("=== FILE:" in prompt_str and "Сгенерируй пакет" in prompt_str)
+        is_oversized_single = (not is_multi_file_batch) and (len(prompt_str) > 8000)
+        web_local_blocked = (
+            eff_prof_str == "web_local"
+            and eff_task_class in ("creative_complex", "architecture")
+            and not attempts_reasons
+        )
+        local_allowed_policy, _ = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=eff_policy)
+        allow_ollama_tier = (
+            allow_ollama_fallback
+            and local_allowed_policy
+            and not is_multi_file_batch
+            and (eff_prof_str != "web_only")
+            and (eff_prof_str == "hybrid" or not web_local_blocked)
+        )
+        if not allow_ollama_tier and is_multi_file_batch:
+            logger.info("[3TierCascade] Skipping Tier 3 local:ollama for oversized/multi-file batch (>8000 chars); requires per-file generation.")
+            attempts_reasons.append("local:ollama: пропущен мультифайловый/большой батч (>8000 симв.)")
+        ollama_prompt = prompt_str
+        if allow_ollama_tier and is_oversized_single:
+            from core.audit import compact_prompt_preserving_file_graph
+            ollama_prompt = compact_prompt_preserving_file_graph(prompt_str, max_chars=7400)
+            logger.info(
+                f"[3TierCascade] Compacted oversized single-file prompt ({len(prompt_str)} -> {len(ollama_prompt)} chars) for Tier 3 local:ollama."
+            )
+        ollama_drv = getattr(self, "ollama", None) if allow_ollama_tier else None
+        if ollama_drv is not None:
+            from core.drivers.ollama import is_embedding_model
+            try:
+                raw_inst = await ollama_drv.list_models()
+                installed = [m for m in raw_inst if m and not is_embedding_model(m)]
+            except Exception:
+                installed = []
+
+            try:
+                from core.hardware_advisor import get_hardware_advice
+                hw_advice = await asyncio.to_thread(get_hardware_advice, bool(installed), installed)
+                vram_gb = float(hw_advice.get("vram_gb") or 0.0)
+                total_ram_gb = float(hw_advice.get("total_ram_gb") or 0.0)
+                rec_pair = hw_advice.get("recommended") or {}
+                rec_coder = rec_pair.get("coder")
+                rec_analyst = rec_pair.get("analyst")
+            except Exception:
+                vram_gb, total_ram_gb, rec_coder, rec_analyst = 0.0, 16.0, None, None
+
+            # Skip local layer cleanly if no models are installed and hardware is too constrained
+            if not installed and vram_gb <= 0.0 and total_ram_gb < 12.0:
+                logger.info("[3TierCascade] Tier 3 Local GPU skipped (no Ollama models and insufficient hardware).")
+            else:
+                local_candidates: List[str] = []
+                # Keep qwen2.5-coder:14b as primary local fallback; deepseek-r1 only when explicitly requested or coder absent
+                pref_low = str(preferred_local_model or "").lower()
+                ordered_local = [preferred_local_model, rec_coder, "qwen2.5-coder:14b"]
+                if "deepseek" in pref_low or "r1" in pref_low:
+                    ordered_local.extend([rec_analyst, "deepseek-r1:14b"])
+                for cand in ordered_local:
+                    if cand and not is_embedding_model(cand):
+                        clean_c = cand[len("ollama/"):] if cand.startswith("ollama/") else cand
+                        if clean_c not in local_candidates and (not installed or clean_c in installed):
+                            local_candidates.append(clean_c)
+                for inst in installed:
+                    if inst and inst not in local_candidates and not is_embedding_model(inst) and "deepseek-r1" not in inst.lower():
+                        local_candidates.append(inst)
+                if not local_candidates and (vram_gb >= 6.0 or total_ram_gb >= 16.0):
+                    local_candidates = ["qwen2.5-coder:14b"]
+
+                for local_m in local_candidates:
+                    prev_local = getattr(self, "_last_local_model", None)
+                    if prev_local and prev_local != local_m and hasattr(ollama_drv, "unload_model"):
+                        await ollama_drv.unload_model(prev_local)
+                    t3_start = time.monotonic()
+                    try:
+                        local_res = await self._invoke_supported(
+                            ollama_drv.send_prompt,
+                            ollama_prompt,
+                            model=local_m,
+                            stage=req_id or "local_gpu",
+                            role_tag=eff_role_tag,
+                        )
+                        self._last_local_model = local_m
+                        dur_ms = max(1, int((time.monotonic() - t3_start) * 1000))
+                        fb_reason = "; ".join(attempts_reasons) if attempts_reasons else None
+                        sel_reason = (
+                            f"Локальный GPU-фоллбэк на 'ollama/{local_m}' (VRAM={vram_gb}GB) после: {fb_reason}"
+                            if fb_reason
+                            else f"Штатный выбор локальной GPU 'ollama/{local_m}'"
+                        )
+                        self._last_route_meta = {
+                            "requested_model": attempts_reasons[0].split(" ")[0] if attempts_reasons else f"ollama/{local_m}",
+                            "actual_model": f"ollama/{local_m}",
+                            "provider": "ollama",
+                            "channel": "Local GPU",
+                            "contour": "local:ollama",
+                            "role_tag": eff_role_tag,
+                            "selection_reason": sel_reason,
+                            "fallback_reason": fb_reason,
+                            "downgraded": bool(fb_reason),
+                            "duration_ms": dur_ms,
+                        }
+                        logger.info(f"[3TierCascade] actual=ollama/{local_m} contour=local:ollama downgraded={bool(fb_reason)} reason={sel_reason}")
+                        return local_res, f"ollama/{local_m}"
+                    except LocalLLMRefusalError as ref_err:
+                        dur_ms = max(1, int((time.monotonic() - t3_start) * 1000))
+                        last_error = ref_err
+                        attempts_reasons.append(f"ollama/{local_m} [refusal]: {ref_err} за {dur_ms}мс")
+                        logger.warning(f"[3TierCascade] Tier 3 Ollama '{local_m}' refused ({dur_ms}ms): {ref_err}")
+                        continue
+                    except Exception as ol_err:
+                        dur_ms = max(1, int((time.monotonic() - t3_start) * 1000))
+                        last_error = ol_err
+                        attempts_reasons.append(f"ollama/{local_m}: {ol_err} за {dur_ms}мс")
+                        logger.warning(f"[3TierCascade] Tier 3 Ollama '{local_m}' failed ({dur_ms}ms): {ol_err}")
+                        continue
+
+        eff_err = last_error or ("; ".join(attempts_reasons) if attempts_reasons else "каналы недоступны или в кулдауне")
+        raise RuntimeError(f"Все 3 уровня каскада (Web -> API pool -> Local GPU) исчерпаны: {eff_err}")
+
     async def query_role_with_fallback(
         self,
         role: str,
@@ -1963,7 +2769,14 @@ class HybridOrchestrator:
         without interrupting the cascade.
         """
         from core.healer import DEFAULT_PROVIDER_MODELS
-        from core.config import config
+        from core.config import (
+    config,
+    is_provider_enabled_by_policy,
+    assert_model_not_blocked,
+    is_model_blocked,
+    resolve_contour,
+    normalize_role_tag,
+)
         cascade_cfg = getattr(getattr(self, "config", None), "cascade", None) or getattr(config, "cascade", None)
         role_cfg = getattr(cascade_cfg, role, None) if cascade_cfg else None
         has_custom_instance_cfg = getattr(self, "config", None) is not None
@@ -2007,11 +2820,29 @@ class HybridOrchestrator:
             if g and g not in candidates:
                 candidates.append(g)
 
+        available_models = await self.get_available_models()
         last_error = None
         for candidate in candidates:
             resolved_candidate = candidate
             if candidate in DEFAULT_PROVIDER_MODELS:
                 resolved_candidate = DEFAULT_PROVIDER_MODELS[candidate][0]
+            if available_models:
+                cand_low = resolved_candidate.lower()
+                is_live = (
+                    resolved_candidate in available_models
+                    or cand_low in available_models
+                    or f"ollama/{cand_low}" in available_models
+                    or (cand_low.startswith("ollama/") and cand_low[len("ollama/"):] in available_models)
+                )
+                detected_prov = self._detect_provider(resolved_candidate) if hasattr(self, "_detect_provider") else None
+                is_known_provider_model = bool(
+                    candidate in DEFAULT_PROVIDER_MODELS
+                    or detected_prov
+                    or cand_low.startswith("ollama/")
+                )
+                if not is_live and is_known_provider_model:
+                    logger.debug(f"[Cascade] Skipping '{resolved_candidate}' (provider/model not active in live pool).")
+                    continue
             if hasattr(mesh, "is_model_zero_quota_everywhere") and mesh.is_model_zero_quota_everywhere(resolved_candidate):
                 logger.info(f"[Cascade] Skipping '{resolved_candidate}' (0/0 Free Tier zero_quota on all active keys).")
                 continue
@@ -2032,12 +2863,7 @@ class HybridOrchestrator:
                 return res, resolved_candidate
             except Exception as e:
                 last_error = e
-                prov = self._detect_provider(resolved_candidate)
                 logger.warning(f"[Cascade] Candidate '{resolved_candidate}' failed for role '{role}': {e}. Failing over...")
-                if prov:
-                    key = mesh.get_active_key(prov)
-                    if key:
-                        mesh.record_failure(prov, key, 500)
                 continue
 
         raise RuntimeError(f"Все кандидаты в каскаде для роли '{role}' ({candidates}) исчерпали квоту или недоступны: {last_error}")
@@ -2268,7 +3094,7 @@ class HybridOrchestrator:
         inject_signature: bool = True
     ) -> AsyncGenerator[str, None]:
         """Streaming version of Closed-Loop Architect Cascade without duplicate plan generation."""
-        arch_model = getattr(self, "architect_model", "gemini-advanced")
+        arch_model = getattr(self, "architect_model", "gemini-4-neon")
         if req_id:
             analytics.record_event(req_id, "cascade_step1", arch_model, "Streaming Architectural Blueprint")
         if inject_signature:
@@ -2352,3 +3178,200 @@ class HybridOrchestrator:
             summary_lines.append("План сохранен в .zca/task_plan.json. Вы можете возобновить выполнение вызовом с resume=True.")
 
         return "\n".join(summary_lines)
+
+    async def route(
+        self,
+        task: str,
+        profile: Optional[str] = None,
+        snapshot: Optional[Any] = None,
+        allowed_providers: Optional[Set[str]] = None,
+        req_id: str = "",
+        timeout_s: Optional[float] = None,
+        task_class: Optional[str] = None,
+        role_tag: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Single in-process routing entrypoint shared by HTTP API and mcp.zca_delegate.
+        Reads immutable model snapshot directly (0 loopback HTTP calls).
+        Enforces web_only and task_class (creative_complex/architecture -> Chrome Bridge, routine -> Ollama).
+        """
+        from core.config import ExecutionPolicyConfig, ExecutionProfile, resolve_execution_channel
+        from core.tier_policy import tier_policy
+        from core.adaptive_router import adaptive_pre_tier0
+        import inspect
+
+        eff_policy = getattr(self, "execution_policy", None) or getattr(config, "execution", None) or ExecutionPolicyConfig()
+        prof_val = getattr(eff_policy.profile, "value", str(eff_policy.profile)).lower()
+        eff_task_class = classify_task_class(task, task_class)
+
+        pre_dec = None
+        if getattr(eff_policy, "pre_tier0_enabled", True):
+            try:
+                pre_dec = await adaptive_pre_tier0.classify(
+                    task,
+                    execution_profile=prof_val,
+                    policy=eff_policy,
+                    ollama_driver=None if prof_val == "web_only" else getattr(self, "ollama", None),
+                    explicit_task_class=task_class,
+                )
+                if not task_class and pre_dec.task_class in ("creative_complex", "architecture", "routine", "research"):
+                    eff_task_class = pre_dec.task_class
+            except Exception as pre_exc:
+                logger.debug(f"[Router] Pre-Tier0 skipped cleanly: {pre_exc}")
+
+        if prof_val == ExecutionProfile.LOCAL_ONLY.value:
+            profile_allowed = {"ollama", "mock"}
+        elif prof_val == ExecutionProfile.WEB_ONLY.value:
+            profile_allowed = {"chrome_bridge", "aistudio_web", "aistudio-web", "gemini", "mock"}
+        elif prof_val in (ExecutionProfile.WEB_LOCAL.value, ExecutionProfile.HYBRID.value):
+            profile_allowed = {"chrome_bridge", "aistudio_web", "aistudio-web", "gemini", "ollama", "mock"}
+        elif prof_val == ExecutionProfile.API_MIXED.value:
+            profile_allowed = {"chrome_bridge", "aistudio_web", "aistudio-web", "gemini", "google_api", "ollama", "mock", "external_api"}
+        else:
+            profile_allowed = {"chrome_bridge", "aistudio_web", "aistudio-web", "gemini", "google_api", "ollama", "mock", "external_api", "anthropic_paid"}
+
+        if allowed_providers is not None:
+            norm_req = {str(p).strip().lower() for p in allowed_providers if str(p).strip()}
+            effective_allowed = norm_req.intersection(profile_allowed)
+            if norm_req and not effective_allowed:
+                return {
+                    "status": "PROVIDER_NOT_ALLOWED",
+                    "error": f"Запрошенные провайдеры {sorted(norm_req)} запрещены профилем '{prof_val}'.",
+                    "allowed_providers": sorted(profile_allowed),
+                }
+        else:
+            effective_allowed = set(profile_allowed)
+
+        # In web_local, creative_complex and architecture tasks NEVER fall down to Ollama unless explicitly forced
+        req_prof = (profile or "fast").strip().lower()
+        explicit_ollama_only = (req_prof in ("local", "zca/fast", "tier:local-fast")) or (
+            allowed_providers is not None and {str(p).strip().lower() for p in allowed_providers} == {"ollama"}
+        )
+        if (
+            prof_val in (ExecutionProfile.WEB_LOCAL.value, ExecutionProfile.WEB_ONLY.value)
+            and eff_task_class in ("creative_complex", "architecture", "research")
+            and not explicit_ollama_only
+        ):
+            effective_allowed.discard("ollama")
+
+        tier_id = pre_dec.target_tier if (pre_dec is not None and not task_class) else tier_policy.classify_tier(task, eff_task_class)
+        aistudio_ready = not mesh.is_channel_in_cooldown("aistudio-web")[0]
+        is_auto_mode = self._is_auto_routing_mode() if hasattr(self, "_is_auto_routing_mode") else True
+        tier_decision = tier_policy.resolve_tier(
+            tier_id,
+            execution_profile=prof_val,
+            aistudio_available=aistudio_ready,
+            allow_explicit_research=(eff_task_class == "research"),
+            allow_explicit_assets=bool(pre_dec and pre_dec.needs_assets),
+            auto_health_rank=is_auto_mode,
+        )
+
+        cards = list(snapshot) if snapshot is not None else list(model_registry.get_snapshot_cards(include_inactive=False))
+        snap_ids = {getattr(c, "id", str(c)) for c in cards if not is_model_blocked(getattr(c, "id", str(c)))}
+
+        if eff_task_class == "research":
+            candidates = [tier_decision.model]
+            if snapshot is None:
+                snap_ids = set()
+        elif prof_val == ExecutionProfile.WEB_ONLY.value or (
+            prof_val in (ExecutionProfile.WEB_LOCAL.value, ExecutionProfile.HYBRID.value)
+            and eff_task_class in ("creative_complex", "architecture")
+            and not explicit_ollama_only
+        ):
+            candidates = [tier_decision.model] + list(tier_decision.fallback_models)
+            for compat_m in ("gemini-4-neon", "gemini-4-hydrogen", "gemini-3.8-flash"):
+                if not is_model_blocked(compat_m) and not tier_policy.is_deprecated_expired(compat_m) and compat_m not in candidates:
+                    candidates.append(compat_m)
+            if prof_val == ExecutionProfile.HYBRID.value and "ollama/qwen2.5-coder:14b" not in candidates:
+                candidates.append("ollama/qwen2.5-coder:14b")
+        elif explicit_ollama_only or (
+            prof_val in (ExecutionProfile.WEB_LOCAL.value, ExecutionProfile.HYBRID.value) and eff_task_class == "routine" and req_prof != "smart"
+        ):
+            candidates = ["ollama/qwen2.5-coder:14b", "qwen2.5-coder:14b"]
+            if snapshot is None:
+                snap_ids = set()
+        elif req_prof in ("smart", "deep", "zca/deep", "tier:coding-top"):
+            candidates = [tier_decision.model] + list(tier_decision.fallback_models) + ["gemini-4-neon", "gemini-3.8-flash", "ollama/qwen2.5-coder:14b"]
+        else:
+            candidates = [tier_decision.model] + list(tier_decision.fallback_models) + ["gemini-3.8-flash", "gemini-4-neon", "ollama/qwen2.5-coder:14b"]
+
+        candidates = [
+            c for c in candidates
+            if not is_model_blocked(c) and not tier_policy.is_deprecated_expired(c)
+        ]
+        if is_auto_mode and len(candidates) > 1 and not explicit_ollama_only and hasattr(mesh, "rank_candidates_by_health"):
+            try:
+                candidates = mesh.rank_candidates_by_health(candidates, channel=tier_decision.channel)
+            except Exception:
+                pass
+
+        chosen_model: Optional[str] = None
+        for cand in candidates:
+            prov_guess = "ollama" if cand.startswith("ollama/") or ":" in cand else ("chrome_bridge" if (cand.startswith("gemini-4-") or cand.startswith("gemma-4-") or cand.startswith("deep-research-")) and prof_val in ("web_local", "web_only", "hybrid") else (self._detect_provider(cand) or "gemini"))
+            chan_guess = resolve_execution_channel(prov_guess, auth_type="browser_session" if prov_guess == "chrome_bridge" else ("local" if prov_guess == "ollama" else "api_key"))
+            if prov_guess in effective_allowed or chan_guess in effective_allowed:
+                if not snap_ids or cand in snap_ids or cand.replace("ollama/", "") in snap_ids:
+                    chosen_model = cand
+                    break
+
+        if not chosen_model:
+            chosen_model = candidates[0] if prof_val == "web_only" else candidates[-1]
+            prov_guess = "ollama" if chosen_model.startswith("ollama/") or ":" in chosen_model else "chrome_bridge"
+            if prov_guess not in effective_allowed:
+                return {
+                    "status": "PROVIDER_NOT_ALLOWED",
+                    "error": f"Нет доступных моделей в разрешённых провайдерах {sorted(effective_allowed)}.",
+                    "allowed_providers": sorted(effective_allowed),
+                }
+
+        assert_model_not_blocked(chosen_model)
+        eff_timeout = float(timeout_s) if timeout_s is not None else (tier_decision.timeout_s if eff_task_class == "research" else None)
+
+        eff_role_tag = normalize_role_tag(role_tag, stage=eff_task_class)
+        q_sig = inspect.signature(self.query)
+        q_params = q_sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in q_params.values())
+        supports_aistudio_kw = ("channel" in q_params) or has_varkw
+        supports_role_kw = ("role_tag" in q_params) or has_varkw
+        extra_role_kw = {"role_tag": eff_role_tag} if supports_role_kw else {}
+        if supports_aistudio_kw and tier_decision.channel == "aistudio-web" and not chosen_model.startswith("ollama/"):
+            coro = self.query(
+                task,
+                chosen_model,
+                req_id=req_id,
+                channel="aistudio-web",
+                thinking_level=tier_decision.thinking_level,
+                structured_output=tier_decision.structured_output,
+                fallback_models=tier_decision.fallback_models,
+                **extra_role_kw,
+            )
+        else:
+            coro = self.query(task, chosen_model, req_id=req_id, **extra_role_kw)
+
+        text = await (asyncio.wait_for(coro, timeout=eff_timeout) if eff_timeout else coro)
+        meta = dict(getattr(self, "_last_route_meta", None) or {})
+        eff_channel = meta.get("channel") or tier_decision.channel
+        eff_provider = meta.get("provider") or self._detect_provider(chosen_model) or "ollama"
+        eff_contour = meta.get("contour") or resolve_contour(provider=eff_provider, channel=eff_channel)
+        if pre_dec is not None:
+            meta.setdefault("route_stage", pre_dec.decided_by)
+            meta.setdefault("route_reason", pre_dec.reason)
+            meta.setdefault("confidence", round(float(pre_dec.confidence), 3))
+            meta.setdefault("cheap_first", bool(pre_dec.cheap_first))
+            meta.setdefault("needs_assets", bool(pre_dec.needs_assets))
+        return {
+            "status": "ok",
+            "model": meta.get("actual_model") or chosen_model,
+            "provider": eff_provider,
+            "tier": tier_decision.tier,
+            "channel": eff_channel,
+            "contour": eff_contour,
+            "role_tag": meta.get("role_tag") or eff_role_tag,
+            "task_class": eff_task_class,
+            "route_stage": pre_dec.decided_by if pre_dec else "policy",
+            "route_reason": pre_dec.reason if pre_dec else "tier_policy",
+            "cheap_first": bool(pre_dec.cheap_first) if pre_dec else False,
+            "needs_assets": bool(pre_dec.needs_assets) if pre_dec else False,
+            "text": text,
+            "route_meta": meta,
+        }

@@ -232,11 +232,13 @@ async def test_healer_orchestrator_registry_and_api_expose_clean_gemini_catalog(
     )
     clean_sub_cfg = SubscriptionsConfig(accounts=[clean_acc])
 
+    from core.config import ExecutionProfile, config as app_cfg
     client = TestClient(app)
     try:
         with patch("core.healer.config_healer.load_or_create", return_value=(clean_sub_cfg, [])), \
              patch("core.healer.config_healer.atomic_save"), \
              patch("core.orchestrator.model_registry", reg), \
+             patch.object(app_cfg.execution, "profile", ExecutionProfile.API_MIXED), \
              patch("core.orchestrator.discover_remote_models", new=AsyncMock(return_value=["models/lyria-3.5", "models/gemini-4-hydrogen"])):
             mesh.sync_active_accounts(clean_sub_cfg.accounts)
             cards = await orch.discover_models(force=True, include_inactive=False)

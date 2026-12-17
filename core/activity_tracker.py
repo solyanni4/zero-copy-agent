@@ -4,12 +4,16 @@ Records every request across API, IDE, MCP, and Web UI channels through a single
 public method `log_event()`, redacting secrets and streaming updates to the UI via SSE.
 """
 import asyncio
+import json
 import logging
+import os
 import re
+import tempfile
 import threading
 import time
 from collections import deque
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 logger = logging.getLogger("zcao.activity")
@@ -52,13 +56,177 @@ def format_actual_target(provider: Optional[str], actual_model: Optional[str]) -
 class ActivityTracker:
     """Thread-safe and async-safe tracker for all live and historical ZCA activity."""
 
-    def __init__(self, max_events: int = 200):
-        self._lock = threading.Lock()
-        self._events: Deque[Dict[str, Any]] = deque(maxlen=max_events)
+    def __init__(
+        self,
+        max_events: int = 200,
+        storage_path: Optional[Path] = None,
+        auto_load: bool = True,
+    ):
+        self._lock = threading.RLock()
+        self._max_events = max(1, int(max_events or 200))
+        self._events: Deque[Dict[str, Any]] = deque(maxlen=self._max_events)
         self._active_requests: Dict[str, Dict[str, Any]] = {}
         self._last_completed: Optional[Dict[str, Any]] = None
+        self._ide_fallback_notice: Optional[Dict[str, Any]] = None
         self._subscribers: List[Tuple[asyncio.Queue, Optional[asyncio.AbstractEventLoop]]] = []
         self._seq = 0
+        self._storage_path: Optional[Path] = Path(storage_path) if storage_path else None
+        self._persisted_lines = 0
+        if self._storage_path is not None and auto_load:
+            self.load_from_disk()
+
+    @property
+    def storage_path(self) -> Optional[Path]:
+        with self._lock:
+            return self._storage_path
+
+    def configure_storage(self, storage_path: Optional[Path], auto_load: bool = True) -> int:
+        with self._lock:
+            if storage_path is None:
+                self._storage_path = None
+                self._persisted_lines = 0
+                return 0
+            new_path = Path(storage_path)
+            already_same = self._storage_path == new_path
+            existing_mem = list(self._events)
+            self._storage_path = new_path
+            if not auto_load:
+                if existing_mem and not already_same:
+                    self._rewrite_disk_locked()
+                return 0
+            loaded = self.load_from_disk()
+            if existing_mem and not already_same:
+                seen_ids = {(e.get("req_id"), e.get("status"), e.get("timestamp")) for e in self._events}
+                unsaved = [
+                    e for e in reversed(existing_mem)
+                    if (e.get("req_id"), e.get("status"), e.get("timestamp")) not in seen_ids
+                ]
+                if unsaved:
+                    for item in unsaved:
+                        self._events.appendleft(item)
+                    self._rewrite_disk_locked()
+            return loaded
+
+    @staticmethod
+    def _atomic_write_text(target: Path, content: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            prefix=f".{target.stem}_",
+            suffix=".tmp",
+            dir=str(target.parent),
+        )
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(content)
+                fh.flush()
+            os.replace(tmp_name, target)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+
+    def _rewrite_disk_locked(self) -> None:
+        if not self._storage_path:
+            return
+        try:
+            chronological = list(reversed(self._events))
+            lines = [json.dumps(ev, ensure_ascii=False) for ev in chronological]
+            content = ("\n".join(lines) + "\n") if lines else ""
+            self._atomic_write_text(self._storage_path, content)
+            self._persisted_lines = len(lines)
+        except Exception:
+            pass
+
+    def _append_disk_locked(self, entry: Dict[str, Any]) -> None:
+        if not self._storage_path:
+            return
+        try:
+            self._storage_path.parent.mkdir(parents=True, exist_ok=True)
+            with self._storage_path.open("a", encoding="utf-8", newline="\n") as fh:
+                fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+                fh.flush()
+            self._persisted_lines += 1
+            if self._persisted_lines > self._max_events * 2:
+                self._rewrite_disk_locked()
+        except Exception:
+            pass
+
+    def load_from_disk(self) -> int:
+        with self._lock:
+            self._events.clear()
+            self._last_completed = None
+            if not self._storage_path or not self._storage_path.is_file():
+                self._persisted_lines = 0
+                return 0
+            loaded: Deque[Dict[str, Any]] = deque(maxlen=self._max_events)
+            valid = 0
+            max_seq = 0
+            try:
+                with self._storage_path.open("r", encoding="utf-8", errors="replace") as fh:
+                    for idx, raw_line in enumerate(fh, start=1):
+                        s = raw_line.strip()
+                        if not s:
+                            continue
+                        try:
+                            ev = json.loads(s)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        valid += 1
+                        try:
+                            max_seq = max(max_seq, int(ev.get("seq") or idx))
+                        except (TypeError, ValueError):
+                            pass
+                        loaded.appendleft(ev)
+            except Exception:
+                return 0
+            self._events = loaded
+            self._seq = max(self._seq, max_seq, valid)
+            self._persisted_lines = valid
+            for ev in self._events:
+                if ev.get("status") in ("done", "error"):
+                    self._last_completed = dict(ev)
+                    break
+            return len(self._events)
+
+    def set_ide_fallback_notice(self, reason: str, job_id: str = "") -> Dict[str, Any]:
+        with self._lock:
+            self._ide_fallback_notice = {
+                "active": True,
+                "reason": _redact_secrets(reason) or "Каналы ZCA недоступны",
+                "job_id": str(job_id or ""),
+                "timestamp": time.time(),
+            }
+            return dict(self._ide_fallback_notice)
+
+    def clear_ide_fallback_notice(self) -> None:
+        with self._lock:
+            self._ide_fallback_notice = None
+
+    def get_ide_fallback_notice(self) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            return dict(self._ide_fallback_notice) if self._ide_fallback_notice else None
+
+    def stop_all_active(self, reason: str = "Остановлено пользователем") -> int:
+        with self._lock:
+            active_ids = list(self._active_requests.keys())
+        stopped = 0
+        for rid in active_ids:
+            try:
+                self.log_event(
+                    req_id=rid,
+                    status="error",
+                    stage_state="error",
+                    error=reason,
+                    detail=reason,
+                )
+                stopped += 1
+            except Exception:
+                pass
+        return stopped
 
     def is_request_active(self, req_id: str) -> bool:
         """Returns True if req_id is currently tracked as active."""
@@ -77,6 +245,8 @@ class ActivityTracker:
         actual_model: Optional[str] = None,
         provider: Optional[str] = None,
         channel: Optional[str] = None,
+        contour: Optional[str] = None,
+        role_tag: Optional[str] = None,
         ttft_ms: Optional[int] = None,
         duration_ms: Optional[int] = None,
         error: Optional[str] = None,
@@ -86,6 +256,9 @@ class ActivityTracker:
         prompt_tokens: Optional[int] = None,
         completion_tokens: Optional[int] = None,
         tokens_saved: Optional[int] = None,
+        selection_reason: Optional[str] = None,
+        fallback_reason: Optional[str] = None,
+        downgraded: Optional[bool] = None,
     ) -> Dict[str, Any]:
         """
         Single unified public method to record any ZCA lifecycle event.
@@ -111,6 +284,15 @@ class ActivityTracker:
             eff_act_model = actual_model or (existing.get("actual_model") if existing else None)
             eff_provider = provider or (existing.get("provider") if existing else None)
             eff_channel = channel or (existing.get("channel") if existing else None)
+            from core.config import normalize_role_tag, resolve_contour
+            eff_contour = contour or (existing.get("contour") if existing else None)
+            if not eff_contour and (eff_provider or eff_channel):
+                eff_contour = resolve_contour(
+                    provider=eff_provider,
+                    channel=eff_channel,
+                    source=eff_source,
+                )
+            eff_role_tag = normalize_role_tag(role_tag, stage=stage or eff_action) or (existing.get("role_tag") if existing else None)
             clean_detail = raw_detail or (existing.get("detail") if existing else None)
 
             eff_stage = (
@@ -156,6 +338,10 @@ class ActivityTracker:
                     existing["provider"] = eff_provider
                 if eff_channel:
                     existing["channel"] = eff_channel
+                if eff_contour:
+                    existing["contour"] = eff_contour
+                if eff_role_tag:
+                    existing["role_tag"] = eff_role_tag
                 existing["stage"] = eff_stage
                 existing["state"] = eff_state
                 if clean_detail:
@@ -173,6 +359,8 @@ class ActivityTracker:
                         ev["provider"] = existing["provider"]
                         ev["actual_target"] = existing["actual_target"]
                         ev["channel"] = existing["channel"]
+                        ev["contour"] = existing.get("contour")
+                        ev["role_tag"] = existing.get("role_tag")
                         ev["stage"] = existing.get("stage", eff_stage)
                         ev["state"] = existing.get("state", eff_state)
                         ev["detail"] = existing["detail"]
@@ -180,6 +368,7 @@ class ActivityTracker:
                         break
                 else:
                     updated_entry = dict(existing)
+                self._rewrite_disk_locked()
                 live_snapshot = self._build_state_locked()
                 subscribers = list(self._subscribers)
                 if subscribers:
@@ -201,6 +390,8 @@ class ActivityTracker:
                     "provider": eff_provider,
                     "actual_target": actual_target,
                     "channel": eff_channel,
+                    "contour": eff_contour,
+                    "role_tag": eff_role_tag,
                     "stage": eff_stage,
                     "state": eff_state,
                     "prompt_tokens": eff_pt,
@@ -227,7 +418,12 @@ class ActivityTracker:
                 "provider": eff_provider,
                 "actual_target": actual_target,
                 "channel": eff_channel,
+                "contour": eff_contour,
+                "role_tag": eff_role_tag,
                 "stage": eff_stage,
+                "selection_reason": _redact_secrets(selection_reason) if selection_reason else None,
+                "fallback_reason": _redact_secrets(fallback_reason) if fallback_reason else None,
+                "downgraded": bool(downgraded) if downgraded is not None else bool(fallback_reason),
                 "state": eff_state,
                 "prompt_tokens": eff_pt,
                 "completion_tokens": eff_ct,
@@ -238,6 +434,7 @@ class ActivityTracker:
                 "detail": clean_detail,
             }
             self._events.appendleft(entry)
+            self._append_disk_locked(entry)
 
             if clean_status in ("done", "error"):
                 self._last_completed = dict(entry)
@@ -245,8 +442,9 @@ class ActivityTracker:
             live_snapshot = self._build_state_locked()
             subscribers = list(self._subscribers)
 
-        route_str = f"{eff_req_model or '?'} -> {actual_target or '?'}"
-        chan_str = f"[{eff_channel or eff_action}]"
+        role_prefix = f"[{eff_role_tag}] " if eff_role_tag else ""
+        route_str = f"{eff_req_model or '?'} -> {role_prefix}{actual_target or '?'}"
+        chan_str = f"[{eff_contour or eff_channel or eff_action}]"
         if clean_status == "error":
             logger.warning(f"[Activity] [{eff_source}] {chan_str} {route_str} ERROR ({computed_dur or 0}ms): {clean_error}")
         elif clean_status in ("started", "done"):
@@ -280,6 +478,8 @@ class ActivityTracker:
                 "provider": None,
                 "actual_target": None,
                 "channel": None,
+                "contour": None,
+                "role_tag": None,
                 "ttft_ms": None,
                 "active_requests": [],
                 "last_completed": dict(self._last_completed) if self._last_completed else None,
@@ -301,6 +501,8 @@ class ActivityTracker:
             "provider": latest.get("provider"),
             "actual_target": latest.get("actual_target"),
             "channel": latest.get("channel"),
+            "contour": latest.get("contour"),
+            "role_tag": latest.get("role_tag"),
             "ttft_ms": latest.get("ttft_ms"),
             "active_requests": [
                 {
@@ -309,6 +511,8 @@ class ActivityTracker:
                     "source": r["source"],
                     "actual_target": r["actual_target"],
                     "channel": r["channel"],
+                    "contour": r.get("contour"),
+                    "role_tag": r.get("role_tag"),
                     "ttft_ms": r["ttft_ms"],
                 }
                 for r in active_list
@@ -328,11 +532,12 @@ class ActivityTracker:
             return [dict(e) for e in list(self._events)[:safe_limit]]
 
     def clear(self):
-        """Clears stored activity events and resets active tracking."""
+        """Clears stored activity events (memory and disk) and resets active tracking."""
         with self._lock:
             self._events.clear()
             self._active_requests.clear()
             self._last_completed = None
+            self._rewrite_disk_locked()
             live_snapshot = self._build_state_locked()
             subscribers = list(self._subscribers)
         if subscribers:

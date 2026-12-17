@@ -50,7 +50,7 @@ def test():
     # 3. Test /v1/chat/completions (Non-streaming)
     try:
         payload = {
-            "model": "gemini-advanced",
+            "model": "gemini-4-neon",
             "messages": [
                 {"role": "system", "content": "You are a helpful assistant."},
                 {"role": "user", "content": "Hello! Can you help me check if zero-copy-agent works?"}

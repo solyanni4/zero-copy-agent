@@ -104,7 +104,9 @@ def test_healer_atomic_save_pid_uuid_cleanup_and_custom_fields(tmp_path: Path):
     assert len(reloaded["accounts"]) == 2
 
 
-def test_api_add_custom_providers_models_and_ping_proxies():
+def test_api_add_custom_providers_models_and_ping_proxies(monkeypatch):
+    from core.config import ExecutionProfile, config as app_cfg
+    monkeypatch.setattr(app_cfg.execution, "profile", ExecutionProfile.PAID_ESCALATION)
     client = TestClient(app)
     created_ids = []
     try:
