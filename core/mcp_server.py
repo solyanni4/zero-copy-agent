@@ -400,8 +400,184 @@ TOOLS_MANIFEST = [
             },
             "required": ["workspace_dir", "target_file", "issues"]
         }
+    },
+    {
+        "name": "zca_status",
+        "description": "Возвращает компактную сводку текущего или последнего прогона конвейера (стадия, активные файлы, Health/CB каналов, vram_ratio локальной модели, tokens_saved, последние ошибки).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "job_id": {
+                    "type": "string",
+                    "description": "Опциональный идентификатор задачи (по умолчанию активная или последняя)."
+                }
+            }
+        }
+    },
+    {
+        "name": "zca_get_diff",
+        "description": "Возвращает компактный unified diff изменённых файлов в workspace, чтобы IDE не читала файлы целиком.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace_dir": {
+                    "type": "string",
+                    "description": "Путь к директории проекта."
+                },
+                "max_chars": {
+                    "type": "integer",
+                    "description": "Максимум символов diff в ответе (по умолчанию 8000).",
+                    "default": 8000
+                },
+                "target_files": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Опциональный фильтр конкретных файлов."
+                }
+            },
+            "required": ["workspace_dir"]
+        }
     }
 ]
+
+MCP_RESOURCES_MANIFEST = [
+    {
+        "uri": "zca://pipeline/current",
+        "name": "Current ZCA Pipeline Status",
+        "description": "Компактное состояние текущего или последнего запуска автономного конвейера ZCA.",
+        "mimeType": "application/json",
+    },
+    {
+        "uri": "zca://quota/savings",
+        "name": "ZCA Quota & Token Savings",
+        "description": "Сводка сэкономленных токенов, бюджета и здоровья каналов QuotaMesh.",
+        "mimeType": "application/json",
+    },
+]
+
+_STAGE_PROGRESS_PCT: Dict[str, int] = {
+    "queued": 5,
+    "decompose": 15,
+    "tier_0": 35,
+    "execute_module": 45,
+    "model_batch": 55,
+    "contract_recovery": 65,
+    "hard_gate": 75,
+    "visual_qc": 85,
+    "review": 92,
+    "approved": 100,
+    "fallback_to_ide": 100,
+    "failed": 100,
+    "stopped": 100,
+}
+
+
+async def send_mcp_notification(
+    method: str,
+    params: Dict[str, Any],
+    session_id: Optional[str] = None,
+) -> int:
+    """Pushes a JSON-RPC 2.0 MCP notification to target SSE session (or all active sessions)."""
+    payload = {
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    }
+    targets = []
+    if session_id and session_id in active_sessions:
+        targets = [active_sessions[session_id]]
+    elif not session_id:
+        targets = list(active_sessions.values())
+    sent = 0
+    for q in targets:
+        try:
+            q.put_nowait(payload)
+            sent += 1
+        except Exception:
+            pass
+    return sent
+
+
+def _get_local_vram_summary() -> Dict[str, Any]:
+    try:
+        from core.drivers.ollama import ollama_driver
+        ps = getattr(ollama_driver, "_last_placement", None)
+        if isinstance(ps, dict):
+            return {
+                "label": ps.get("label"),
+                "vram_ratio": ps.get("vram_ratio"),
+                "ram_ratio": ps.get("ram_ratio"),
+                "tok_per_sec": ps.get("tok_per_sec"),
+            }
+    except Exception:
+        pass
+    return {"label": None, "vram_ratio": None, "ram_ratio": None, "tok_per_sec": None}
+
+
+def build_zca_status_summary(job_id: Optional[str] = None) -> Dict[str, Any]:
+    """Builds a compact status summary suitable for MCP `zca_status` and `zca://pipeline/current`."""
+    from core.mesh import mesh
+
+    job = None
+    if job_id:
+        job = _pipeline_jobs.get(str(job_id).strip())
+    if job is None and _pipeline_jobs:
+        running = [j for j in _pipeline_jobs.values() if j.get("status") in ("running", "waiting_for_user")]
+        pool = running if running else list(_pipeline_jobs.values())
+        job = max(pool, key=lambda j: float(j.get("updated_at") or 0.0))
+
+    summary_sav = analytics.get_summary()
+    ch_health_raw = mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {}
+    compact_health = {
+        k: {
+            "health_score": v.get("health_score"),
+            "cb_state": v.get("cb_state"),
+            "cooldown_active": bool(v.get("cooldown_active")),
+        }
+        for k, v in (ch_health_raw or {}).items()
+    }
+    local_vram = _get_local_vram_summary()
+
+    return {
+        "version": __version__,
+        "job_id": job.get("job_id") if job else None,
+        "status": job.get("status") if job else "idle",
+        "stage": job.get("step") if job else "idle",
+        "tier": job.get("tier") if job else 0,
+        "active_files": list(job.get("active_files") or []) if job else [],
+        "module": job.get("module", "") if job else "",
+        "tokens_saved": int(summary_sav.get("tokens_saved", 0) or 0),
+        "saved_usd": float(summary_sav.get("total_saved_usd", 0.0) or 0.0),
+        "local_vram": local_vram,
+        "channel_health": compact_health,
+        "last_errors": (job.get("logs", [])[-5:] if job else []),
+        "fallback_reason": job.get("fallback_reason") if job else None,
+        "ide_handoff": job.get("ide_handoff") if job else None,
+    }
+
+
+def read_mcp_resource(uri: str) -> Dict[str, Any]:
+    """Reads structured JSON content for supported `zca://` MCP resources."""
+    from core.mesh import mesh
+
+    clean_uri = str(uri or "").strip()
+    if clean_uri == "zca://pipeline/current":
+        data = build_zca_status_summary()
+        return {"uri": clean_uri, "mimeType": "application/json", "text": json.dumps(data, ensure_ascii=False)}
+    if clean_uri == "zca://quota/savings":
+        sav = analytics.get_summary()
+        ch = mesh.get_channel_health_snapshot() if hasattr(mesh, "get_channel_health_snapshot") else {}
+        data = {
+            "version": __version__,
+            "tokens_saved": int(sav.get("tokens_saved", 0) or 0),
+            "tokens_saved_pct": float(sav.get("tokens_saved_pct", 0.0) or 0.0),
+            "total_saved_usd": float(sav.get("total_saved_usd", 0.0) or 0.0),
+            "total_requests": int(sav.get("total_requests", 0) or 0),
+            "channel_count": len(ch or {}),
+            "cooldowns": mesh.get_channel_cooldowns() if hasattr(mesh, "get_channel_cooldowns") else {},
+        }
+        return {"uri": clean_uri, "mimeType": "application/json", "text": json.dumps(data, ensure_ascii=False)}
+    raise ValueError(f"Ресурс не найден: {clean_uri}")
 
 def _resolve_gemini_analysis_model(orchestrator_obj: Any, requested_model: Any = None) -> str:
     """Resolves explicit, active, or configured Gemini model without hardcoding a dead ID."""
@@ -786,7 +962,51 @@ async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: st
             logs.append(f"[{job['step']}|tier_{job['tier']}] {msg}")
             if len(logs) > 30:
                 del logs[:-30]
+        if evt.get("file"):
+            af = job.setdefault("active_files", [])
+            f_str = str(evt["file"])
+            if f_str not in af:
+                af.append(f_str)
+                if len(af) > 12:
+                    del af[:-12]
         job["updated_at"] = time.time()
+
+        # Stream real-time MCP progress & logging notifications to connected IDE clients
+        prog_pct = int(evt.get("progress") or _STAGE_PROGRESS_PCT.get(str(step).lower(), min(95, 20 + int(job.get("tier", 0)) * 18)))
+        local_vram = _get_local_vram_summary()
+        vram_tag = f" | {local_vram['label']}" if local_vram.get("label") else ""
+        sav_tok = int(analytics.get_summary().get("tokens_saved", 0) or 0)
+        ch_model = evt.get("model") or evt.get("channel") or f"tier_{job['tier']}"
+        prog_msg = f"[{job['step']}] {evt.get('file') or job.get('module') or ''} ({ch_model}{vram_tag}) · saved={sav_tok} tok"
+        try:
+            loop = asyncio.get_running_loop()
+            tok = job.get("_progress_token") or job_id
+            sid = job.get("_session_id")
+            loop.create_task(
+                send_mcp_notification(
+                    "notifications/progress",
+                    {
+                        "progressToken": tok,
+                        "progress": prog_pct,
+                        "total": 100,
+                        "message": prog_msg.strip(),
+                    },
+                    session_id=sid,
+                )
+            )
+            loop.create_task(
+                send_mcp_notification(
+                    "notifications/message",
+                    {
+                        "level": "info",
+                        "logger": "zero-copy-agent",
+                        "data": msg or prog_msg.strip(),
+                    },
+                    session_id=sid,
+                )
+            )
+        except Exception:
+            pass
 
     async def _ask_user(questions: list[str]) -> str:
         reply_evt = asyncio.Event()
@@ -859,6 +1079,17 @@ async def _run_autonomous_pipeline_job(job_id: str, task: str, workspace_dir: st
                 f"Конвейер ZCA исчерпал доступные каналы (причина: {err_str}), "
                 f"дальнейшая генерация выполняется силами IDE."
             )
+            try:
+                from core.agent_bus import build_ide_handoff_payload
+                job["ide_handoff"] = build_ide_handoff_payload(
+                    workspace_dir=workspace_dir,
+                    target_files=list(job.get("active_files") or []),
+                    reason=err_str,
+                    last_error=err_str,
+                    task_id=job_id,
+                )
+            except Exception as handoff_exc:
+                logger.debug(f"[MCP] Failed to build IDE handoff envelope: {handoff_exc}")
             activity_tracker.set_ide_fallback_notice(err_str, job_id=job_id)
             activity_tracker.log_event(
                 req_id=job_id,
@@ -961,6 +1192,9 @@ async def execute_tool(
             "updated_at": now,
             "result": None,
             "error": None,
+            "_session_id": session_id,
+            "_progress_token": progress_token or job_id,
+            "active_files": [],
         }
         _pipeline_tasks[job_id] = asyncio.create_task(_run_autonomous_pipeline_job(job_id, task, workspace_dir))
         return json.dumps({"job_id": job_id, "status": "running"}, ensure_ascii=False)
@@ -1269,6 +1503,19 @@ async def execute_tool(
         )
         return json.dumps(res, ensure_ascii=False)
 
+    elif name == "zca_status":
+        summary = build_zca_status_summary(job_id=arguments.get("job_id"))
+        return json.dumps(summary, ensure_ascii=False)
+
+    elif name == "zca_get_diff":
+        from core.agent_bus import build_compact_workspace_diff
+        diff_res = build_compact_workspace_diff(
+            workspace_dir=str(arguments.get("workspace_dir") or "."),
+            max_chars=int(arguments.get("max_chars") or 8000),
+            target_files=arguments.get("target_files"),
+        )
+        return json.dumps(diff_res, ensure_ascii=False)
+
     return f"Неизвестный инструмент: '{name}'"
 
 async def handle_jsonrpc(req: Dict[str, Any], session_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -1286,7 +1533,9 @@ async def handle_jsonrpc(req: Dict[str, Any], session_id: Optional[str] = None) 
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {
-                    "tools": {}
+                    "tools": {},
+                    "logging": {},
+                    "resources": {"subscribe": False, "listChanged": False},
                 },
                 "serverInfo": {
                     "name": "zero-copy-agent",
@@ -1294,6 +1543,29 @@ async def handle_jsonrpc(req: Dict[str, Any], session_id: Optional[str] = None) 
                 }
             }
         }
+
+    elif method == "resources/list":
+        return {
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"resources": MCP_RESOURCES_MANIFEST},
+        }
+
+    elif method == "resources/read":
+        uri = str(params.get("uri") or "")
+        try:
+            res_obj = read_mcp_resource(uri)
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {"contents": [res_obj]},
+            }
+        except Exception as exc:
+            return {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32002, "message": str(exc)},
+            }
 
     elif method in ("notifications/initialized", "initialized"):
         logger.info("[MCP] Client initialized session successfully.")

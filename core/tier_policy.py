@@ -192,7 +192,13 @@ class TierPolicyManager:
         norm = normalize_model_id(model_id)
         if not norm:
             return False
-        dep_map = self._data.get("deprecated_models") or {}
+        dep_map = dict(self._data.get("deprecated_models") or {})
+        try:
+            from core.model_catalog import get_catalog_deprecated_map
+            for k, v in get_catalog_deprecated_map().items():
+                dep_map.setdefault(k, v)
+        except Exception:
+            pass
         meta = dep_map.get(norm)
         if not isinstance(meta, dict):
             return False
@@ -208,7 +214,13 @@ class TierPolicyManager:
 
     def is_deprecated_model(self, model_id: Optional[str]) -> bool:
         norm = normalize_model_id(model_id)
-        dep_map = self._data.get("deprecated_models") or {}
+        dep_map = dict(self._data.get("deprecated_models") or {})
+        try:
+            from core.model_catalog import get_catalog_deprecated_map
+            for k, v in get_catalog_deprecated_map().items():
+                dep_map.setdefault(k, v)
+        except Exception:
+            pass
         return norm in dep_map
 
     def _is_model_permitted(
@@ -222,6 +234,12 @@ class TierPolicyManager:
             return False
         if is_model_blocked(model_id):
             return False
+        try:
+            from core.model_catalog import is_model_blocked_dynamic
+            if is_model_blocked_dynamic(model_id):
+                return False
+        except Exception:
+            pass
         if self.is_deprecated_expired(model_id, today=today):
             return False
         prof = str(execution_profile or "web_only").strip().lower()
@@ -248,6 +266,13 @@ class TierPolicyManager:
             for m in cfg.get("models") or []:
                 if normalize_model_id(m) == norm or m.strip().lower() == model_id.strip().lower():
                     return int(tid)
+        try:
+            from core.model_catalog import get_model_metadata
+            meta = get_model_metadata(norm)
+            if isinstance(meta, dict) and meta.get("tier") is not None:
+                return int(meta["tier"])
+        except Exception:
+            pass
         return None
 
     def get_fallback_models(

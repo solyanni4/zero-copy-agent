@@ -19,7 +19,7 @@ try:
     from core.version import __version__
     CURRENT_VERSION = __version__
 except Exception:
-    CURRENT_VERSION = "1.4.0"
+    CURRENT_VERSION = "1.6.1"
 GITHUB_REPO = "solyanni4/zero-copy-agent"
 
 
@@ -67,7 +67,9 @@ def check_github_updates(current_version: str = CURRENT_VERSION) -> Dict[str, An
         return {
             "status": "offline",
             "has_update": False,
+            "update_available": False,
             "version": current_version,
+            "current_version": current_version,
             "latest_version": current_version,
             "commit": "local",
             "message": "Нет связи с GitHub (проверка не выполнена)",
@@ -79,9 +81,13 @@ def check_github_updates(current_version: str = CURRENT_VERSION) -> Dict[str, An
     body = latest_release.get("body", "Плановое обновление стабильности")
 
     download_url = html_url
+    sha256_digest = ""
     for asset in latest_release.get("assets", []):
         if asset.get("name", "").endswith(".exe"):
             download_url = asset.get("browser_download_url", html_url)
+            raw_digest = str(asset.get("digest") or "").strip()
+            if raw_digest.lower().startswith("sha256:"):
+                sha256_digest = raw_digest.split(":", 1)[1].strip().lower()
             break
 
     # Simple semver check
@@ -96,13 +102,16 @@ def check_github_updates(current_version: str = CURRENT_VERSION) -> Dict[str, An
     return {
         "status": "ok",
         "has_update": has_update,
+        "update_available": has_update,
         "version": current_version,
+        "current_version": current_version,
         "latest_version": tag_name or current_version,
         "commit": tag_name or "latest",
         "release_url": html_url,
         "download_url": download_url,
-        "release_notes": body[:300] if body else "",
-        "message": f"Доступна новая версия v{tag_name}!" if has_update else f"Версия v{current_version} актуальна."
+        "sha256_digest": sha256_digest,
+        "release_notes": body[:1200] if body else "",
+        "message": f"Доступна новая версия v{tag_name}" if has_update else f"Версия v{current_version} актуальна."
     }
 
 
@@ -121,8 +130,11 @@ _update_state: Dict[str, Any] = {
 
 
 def get_update_state() -> Dict[str, Any]:
-    """Returns current state of the in-app update process."""
-    return dict(_update_state)
+    """Returns current state of the in-app update process (with legacy UI aliases)."""
+    snap = dict(_update_state)
+    snap["progress"] = snap.get("percent", 0.0)
+    snap["done"] = snap.get("status") in ("applying", "done")
+    return snap
 
 
 def get_current_exe_path() -> Path:
@@ -135,11 +147,33 @@ def get_current_exe_path() -> Path:
     return Path(sys.executable).resolve()
 
 
-def start_in_app_update(download_url: str = None) -> Dict[str, Any]:
+def _is_safe_self_update_target(target_exe: Path) -> bool:
+    """Prevents overwriting python.exe when running from source."""
+    if getattr(sys, "frozen", False):
+        return True
+    name = target_exe.name.lower()
+    return "python" not in name and name.endswith(".exe")
+
+
+def start_in_app_update(download_url: str = None, expected_sha256: str = None) -> Dict[str, Any]:
     """Initiates chunked download and detached swap in background thread."""
     global _update_state
     if _update_state["status"] == "downloading":
         return {"status": "ok", "message": "Обновление уже скачивается"}
+
+    target_exe = get_current_exe_path()
+    if not _is_safe_self_update_target(target_exe):
+        msg = "Автозамена доступна только для собранного zero-copy-agent.exe (в режиме исходников используй git pull)."
+        _update_state = {
+            "status": "error",
+            "percent": 0.0,
+            "downloaded_bytes": 0,
+            "total_bytes": 0,
+            "speed": "",
+            "error": msg,
+            "message": msg,
+        }
+        return {"status": "error", "message": msg}
 
     _update_state = {
         "status": "downloading",
@@ -148,30 +182,41 @@ def start_in_app_update(download_url: str = None) -> Dict[str, Any]:
         "total_bytes": 0,
         "speed": "0 КБ/с",
         "error": "",
-        "message": "Подключение к серверу обновлений..."
+        "message": "Подключение к GitHub Releases..."
     }
 
     import threading
-    threading.Thread(target=_run_update_worker, args=(download_url,), daemon=True).start()
+    threading.Thread(target=_run_update_worker, args=(download_url, expected_sha256), daemon=True).start()
     return {"status": "ok", "message": "Процесс обновления запущен"}
 
 
-def _run_update_worker(download_url: str = None):
+def _verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    """Verifies SHA-256 checksum of downloaded binary when digest is supplied."""
+    exp = str(expected_sha256 or "").strip().lower()
+    if not exp:
+        return True
+    import hashlib
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(block)
+    return h.hexdigest().lower() == exp
+
+
+def _run_update_worker(download_url: str = None, expected_sha256: str = None):
     global _update_state
     import time
     from pathlib import Path
 
     try:
-        # 1. Resolve URL if not supplied
-        if not download_url:
+        # 1. Resolve URL & optional SHA-256 digest if not supplied
+        if not download_url or not str(download_url).endswith(".exe"):
             info = check_github_updates()
             download_url = info.get("download_url")
-            if not download_url or not info.get("has_update"):
-                download_url = info.get("download_url") or "https://github.com/solyanni4/zero-copy-agent/releases/latest"
-
-        if not download_url.endswith(".exe"):
-            info = check_github_updates()
-            download_url = info.get("download_url")
+            if not expected_sha256:
+                expected_sha256 = info.get("sha256_digest") or ""
+            if not download_url or not str(download_url).endswith(".exe"):
+                raise RuntimeError("В последнем релизе GitHub не найден готовый файл .exe для автообновления.")
 
         # 2. Prepare staging dir in LOCALAPPDATA
         local_app_data = os.getenv("LOCALAPPDATA") or str(Path.home())
@@ -226,7 +271,10 @@ def _run_update_worker(download_url: str = None):
                         _update_state["message"] = f"Скачивание: {_update_state['percent']}% ({_update_state['speed']})"
                         last_emit = now
 
-        # Finalize file
+        # Finalize file & verify optional SHA-256 digest from GitHub API
+        if expected_sha256 and not _verify_file_sha256(part_file, expected_sha256):
+            part_file.unlink(missing_ok=True)
+            raise RuntimeError("Контрольная сумма SHA-256 скачанного файла не совпала с релизом GitHub.")
         if staged_exe.exists():
             staged_exe.unlink(missing_ok=True)
         part_file.replace(staged_exe)
@@ -265,7 +313,13 @@ for ($i = 0; $i -lt 40; $i++) {{
 if (Test-Path $targetExe) {{
     Move-Item -Path $targetExe -Destination $backupExe -Force
 }}
-Move-Item -Path $stagedExe -Destination $targetExe -Force
+try {{
+    Move-Item -Path $stagedExe -Destination $targetExe -Force
+}} catch {{
+    if ((Test-Path $backupExe) -and -not (Test-Path $targetExe)) {{
+        Move-Item -Path $backupExe -Destination $targetExe -Force
+    }}
+}}
 Start-Process -FilePath $targetExe
 """
             script_path.write_text(ps_script, encoding="utf-8")

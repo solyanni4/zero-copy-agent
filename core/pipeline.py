@@ -2112,6 +2112,17 @@ class AutonomousPipeline:
                             self._hard_stopped_files.add(target_file)
                             break
                         raise
+                elif str(model_id or "").startswith("ollama/") and not self._are_cloud_contours_unavailable() and tier < MAX_TIER:
+                    if model_id:
+                        failed_models_on_file.add(str(model_id).strip().lower())
+                    last_errors = [f"Локальный контур '{model_id}' не ответил для '{target_file}': {call_exc}"]
+                    tier = 1
+                    tier_error_history = []
+                    logger.warning(
+                        f"[Pipeline] Local tier_0 '{model_id}' failed for '{target_file}' ({call_exc}); "
+                        f"escalating to live web channel (tier_1) before IDE fallback."
+                    )
+                    continue
                 else:
                     if self._are_cloud_contours_unavailable():
                         if model_id:

@@ -73,7 +73,11 @@ async def test_cascade_architect_via_mesh_api_key():
     mock_engine.is_ready = False
     mock_engine.query = AsyncMock(side_effect=Exception("Browser not available"))
 
+    from core.config import ExecutionPolicyConfig, ExecutionProfile
+
     orch = HybridOrchestrator(browser_engine=mock_engine)
+    orch.execution_policy = ExecutionPolicyConfig(profile=ExecutionProfile.API_MIXED, local_llm_enabled=False)
+    orch.ollama.list_models = AsyncMock(return_value=[])
     orch.enable_local_gate = False
     orch.enable_architect_audit = False
     orch.breakpoint_enabled = False

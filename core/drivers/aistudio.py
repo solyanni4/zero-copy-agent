@@ -274,6 +274,50 @@ class AIStudioWebDriver(BaseDriver):
         await self._set_toggle_by_label(["structured output", "structured outputs"], bool(structured_output))
         return selected_model
 
+    async def list_available_models(self) -> List[str]:
+        """Reads visible enabled model options from AI Studio Run settings without altering current selection."""
+        if not self.page:
+            return []
+        from core.model_catalog import normalize_web_model_label
+
+        found: List[str] = []
+        seen: set = set()
+        try:
+            selector_btn = await self.page.query_selector(
+                'button[aria-label*="Model"], [role="combobox"][aria-label*="Model"], ms-model-selector button'
+            )
+            if not selector_btn:
+                return []
+            await _safe_click(selector_btn, timeout=3000)
+            await asyncio.sleep(0.25)
+            raw_items = await self.page.evaluate(
+                """() => {
+                    const out = [];
+                    const opts = Array.from(document.querySelectorAll('[role="option"], mat-option, ms-model-option, button[data-model-id]'));
+                    for (const o of opts) {
+                        if (o.getAttribute('aria-disabled') === 'true' || o.hasAttribute('disabled')) continue;
+                        const mid = (o.getAttribute('data-model-id') || '').trim();
+                        const txt = (o.innerText || o.getAttribute('aria-label') || '').trim();
+                        if (mid) out.push(mid);
+                        else if (txt) out.push(txt);
+                    }
+                    return out;
+                }"""
+            )
+            try:
+                if hasattr(self.page, "keyboard") and self.page.keyboard:
+                    await self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            for raw in raw_items or []:
+                norm = normalize_web_model_label(str(raw))
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    found.append(norm)
+        except Exception as exc:
+            logger.debug(f"[AIStudioDriver] list_available_models failed: {exc}")
+        return found
+
     async def _fill_system_instructions(self, system_instructions: Optional[str]) -> None:
         text = str(system_instructions or "").strip()
         if not text or not self.page:

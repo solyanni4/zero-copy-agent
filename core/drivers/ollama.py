@@ -6,6 +6,7 @@ Zero cloud tokens, ultra-low latency, and 100% offline-ready.
 import asyncio
 import json
 import os
+import platform
 import re
 import time
 import uuid
@@ -114,6 +115,205 @@ def detect_llm_refusal(text: str) -> Optional[str]:
     return None
 
 
+def detect_memory_architecture(
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Detects host memory model without CUDA-specific checks (handles Apple Silicon Unified Memory)."""
+    sys_name = str(system if system is not None else platform.system() or "").strip()
+    mach_name = str(machine if machine is not None else platform.machine() or "").strip()
+    is_apple_silicon = sys_name.lower() == "darwin" and mach_name.lower() in ("arm64", "aarch64")
+    return {
+        "system": sys_name or "unknown",
+        "machine": mach_name or "unknown",
+        "unified_memory": is_apple_silicon,
+        "memory_mode": "unified_memory" if is_apple_silicon else "discrete_or_shared",
+    }
+
+
+def _match_ollama_ps_entry(models: Any, model_name: Optional[str]) -> Optional[Dict[str, Any]]:
+    if not isinstance(models, list) or not models:
+        return None
+    target = str(model_name or "").strip()
+    if target.lower().startswith("ollama/"):
+        target = target[len("ollama/"):]
+    if not target:
+        for item in models:
+            if isinstance(item, dict) and (item.get("name") or item.get("model")):
+                return item
+        return None
+
+    target_low = target.lower()
+    target_base = target_low.split(":", 1)[0]
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        cand = str(item.get("name") or item.get("model") or "").strip().lower()
+        if cand == target_low:
+            return item
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        cand = str(item.get("name") or item.get("model") or "").strip().lower()
+        cand_base = cand.split(":", 1)[0]
+        if cand_base == target_base and (
+            target_low == target_base or cand == f"{target_base}:latest" or target_low == f"{cand_base}:latest"
+        ):
+            return item
+    return None
+
+
+def analyze_ollama_ps_placement(
+    ps_payload: Optional[Dict[str, Any]],
+    model_name: Optional[str] = None,
+    *,
+    profile: str = "auto",
+    tok_per_sec: Optional[float] = None,
+    system: Optional[str] = None,
+    machine: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Parses Ollama /api/ps payload into VRAM/RAM placement ratios, status label, and optional hint."""
+    from core.config import normalize_local_llm_profile
+
+    prof = normalize_local_llm_profile(profile)
+    arch = detect_memory_architecture(system=system, machine=machine)
+    unified = bool(arch["unified_memory"])
+    clean_model = str(model_name or "").strip()
+    if clean_model.lower().startswith("ollama/"):
+        clean_model = clean_model[len("ollama/"):]
+
+    speed_val: Optional[float] = None
+    if tok_per_sec is not None:
+        try:
+            speed_val = round(max(0.0, float(tok_per_sec)), 2)
+        except (TypeError, ValueError):
+            speed_val = None
+
+    if not isinstance(ps_payload, dict):
+        hint = None
+        if prof == "performance" and not unified and speed_val is not None and speed_val < 10.0:
+            hint = (
+                f"Модель {clean_model or 'ollama'} работает со скоростью {speed_val:.1f} tok/s "
+                "(ниже 10 tok/s). Проверьте размер контекста (num_ctx) или выбор GPU в настройках Ollama."
+            )
+        return {
+            "available": False,
+            "model": clean_model or None,
+            "placement": "unavailable",
+            "status_label": "Недоступно",
+            "vram_ratio": None,
+            "ram_ratio": None,
+            "size": 0,
+            "size_vram": 0,
+            "unified_memory": unified,
+            "memory_mode": arch["memory_mode"],
+            "profile": prof,
+            "tok_per_sec": speed_val,
+            "hint": hint,
+        }
+
+    entry = _match_ollama_ps_entry(ps_payload.get("models"), clean_model)
+    if entry is None:
+        hint = None
+        if prof == "performance" and not unified and speed_val is not None and speed_val < 10.0:
+            hint = (
+                f"Модель {clean_model or 'ollama'} работает со скоростью {speed_val:.1f} tok/s "
+                "(ниже 10 tok/s). Проверьте размер контекста (num_ctx) или выбор GPU в настройках Ollama."
+            )
+        return {
+            "available": True,
+            "model": clean_model or None,
+            "placement": "idle",
+            "status_label": "Модель не в памяти",
+            "vram_ratio": None,
+            "ram_ratio": None,
+            "size": 0,
+            "size_vram": 0,
+            "unified_memory": unified,
+            "memory_mode": arch["memory_mode"],
+            "profile": prof,
+            "tok_per_sec": speed_val,
+            "hint": hint,
+        }
+
+    matched_name = str(entry.get("name") or entry.get("model") or clean_model or "ollama")
+    try:
+        size = max(0, int(entry.get("size") or 0))
+    except (TypeError, ValueError):
+        size = 0
+    try:
+        size_vram = max(0, int(entry.get("size_vram") or 0))
+    except (TypeError, ValueError):
+        size_vram = 0
+
+    vram_ratio = round(max(0.0, min(100.0, (size_vram / size) * 100.0)), 1) if size > 0 else 0.0
+    ram_ratio = round(max(0.0, 100.0 - vram_ratio), 1)
+
+    if unified:
+        placement = "unified_memory"
+        status_label = "Unified Memory"
+        hint = None
+    else:
+        if vram_ratio >= 99.5:
+            placement = "gpu"
+            status_label = "GPU (100% VRAM)"
+        elif vram_ratio > 0.0:
+            v_int = int(round(vram_ratio))
+            r_int = max(0, 100 - v_int)
+            placement = "hybrid"
+            status_label = f"HYBRID ({v_int}% VRAM / {r_int}% RAM)"
+        else:
+            placement = "cpu_igpu"
+            status_label = "CPU / iGPU (0% VRAM)"
+
+        hint = None
+        if prof == "performance" and (vram_ratio < 50.0 or (speed_val is not None and speed_val < 10.0)):
+            speed_part = f", {speed_val:.1f} tok/s" if speed_val is not None else ""
+            hint = (
+                f"Модель {matched_name} работает частично/полностью на CPU/RAM "
+                f"(VRAM: {int(round(vram_ratio))}%{speed_part}). "
+                "Проверьте размер контекста (num_ctx) или выбор GPU в настройках Ollama."
+            )
+
+    return {
+        "available": True,
+        "model": matched_name,
+        "placement": placement,
+        "status_label": status_label,
+        "vram_ratio": vram_ratio,
+        "ram_ratio": ram_ratio,
+        "size": size,
+        "size_vram": size_vram,
+        "unified_memory": unified,
+        "memory_mode": arch["memory_mode"],
+        "profile": prof,
+        "tok_per_sec": speed_val,
+        "hint": hint,
+    }
+
+
+def _compute_tok_per_sec(
+    eval_count: Optional[Any],
+    eval_duration_ns: Optional[Any],
+    duration_ms: int,
+) -> Optional[float]:
+    try:
+        cnt = int(eval_count) if eval_count is not None else 0
+    except (TypeError, ValueError):
+        return None
+    if cnt <= 0:
+        return None
+    try:
+        ns = int(eval_duration_ns) if eval_duration_ns is not None else 0
+    except (TypeError, ValueError):
+        ns = 0
+    if ns > 0:
+        return round(cnt / (ns / 1_000_000_000.0), 2)
+    if duration_ms > 0:
+        return round(cnt / (duration_ms / 1000.0), 2)
+    return None
+
+
 def _inspect_ollama_start(
     model: str,
     prompt_text: str,
@@ -148,6 +348,7 @@ def _inspect_ollama_finish(
     error: Optional[str] = None,
     tokens: Optional[int] = None,
     model: Optional[str] = None,
+    metadata: Optional[Dict[str, Any]] = None,
 ) -> None:
     try:
         from core.browser_session import web_session_inspector
@@ -158,6 +359,7 @@ def _inspect_ollama_finish(
             response_text=response_text,
             error=error,
             tokens=tokens,
+            metadata=metadata,
         )
     except Exception:
         pass
@@ -202,6 +404,29 @@ class OllamaDriver(BaseDriver):
         self._proxy_mode = "direct" if self.is_local else "auto"
         self.max_parallel = max(1, int(os.getenv("ZCA_OLLAMA_MAX_PARALLEL", "1")))
         self._semaphore = asyncio.Semaphore(self.max_parallel)
+        self._eco_semaphore = asyncio.Semaphore(1)
+        self.last_placement_info: Optional[Dict[str, Any]] = None
+
+    @classmethod
+    def _get_active_local_profile(cls) -> Tuple[str, int]:
+        from core.config import config as app_cfg, normalize_local_llm_eco_num_ctx, normalize_local_llm_profile
+
+        exec_cfg = getattr(app_cfg, "execution", None)
+        pol_cfg = getattr(app_cfg, "policies", None)
+        raw_prof = getattr(exec_cfg, "local_llm_profile", None) or getattr(pol_cfg, "local_llm_profile", "auto")
+        raw_ctx = getattr(exec_cfg, "local_llm_eco_num_ctx", None)
+        if raw_ctx is None:
+            raw_ctx = getattr(pol_cfg, "local_llm_eco_num_ctx", None)
+        return normalize_local_llm_profile(raw_prof), normalize_local_llm_eco_num_ctx(raw_ctx)
+
+    def _get_effective_semaphore(self, profile: Optional[str] = None) -> asyncio.Semaphore:
+        from core.config import normalize_local_llm_profile
+
+        active_prof, _ = self._get_active_local_profile()
+        eff_prof = normalize_local_llm_profile(profile) if profile is not None else active_prof
+        if eff_prof == "eco":
+            return self._eco_semaphore
+        return self._semaphore
 
     async def is_authenticated(self, force: bool = False) -> bool:
         """Returns True if local Ollama daemon is active and responsive."""
@@ -338,12 +563,28 @@ class OllamaDriver(BaseDriver):
         return any(marker in low for marker in ("deepseek-r1", "qwq", "-r1:", "reasoning"))
 
     @classmethod
-    def _build_ollama_options(cls, model: Optional[str] = None, max_tokens: Optional[int] = None) -> Dict[str, Any]:
-        """Builds Ollama runtime options with safe num_ctx, thinking-aware num_predict, and low temperature."""
-        try:
-            num_ctx = int(os.getenv("ZCA_OLLAMA_NUM_CTX", "8192"))
-        except ValueError:
-            num_ctx = 8192
+    def _build_ollama_options(
+        cls,
+        model: Optional[str] = None,
+        max_tokens: Optional[int] = None,
+        profile: Optional[str] = None,
+        eco_num_ctx: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Builds Ollama runtime options respecting local_llm_profile (auto/eco/performance)."""
+        from core.config import normalize_local_llm_eco_num_ctx, normalize_local_llm_profile
+
+        active_prof, active_eco_ctx = cls._get_active_local_profile()
+        eff_prof = normalize_local_llm_profile(profile) if profile is not None else active_prof
+        eff_eco_ctx = normalize_local_llm_eco_num_ctx(eco_num_ctx) if eco_num_ctx is not None else active_eco_ctx
+
+        if eff_prof == "eco":
+            num_ctx = eff_eco_ctx
+        else:
+            try:
+                num_ctx = int(os.getenv("ZCA_OLLAMA_NUM_CTX", "8192"))
+            except ValueError:
+                num_ctx = 8192
+
         num_predict = int(max_tokens) if max_tokens and int(max_tokens) > 0 else 8192
         if cls.is_thinking_model(model):
             num_predict = max(num_predict, 2048)
@@ -352,6 +593,78 @@ class OllamaDriver(BaseDriver):
             "num_predict": num_predict,
             "temperature": 0.2,
         }
+
+    async def inspect_model_placement(
+        self,
+        model: Optional[str] = None,
+        *,
+        timeout: float = 1.5,
+        profile: Optional[str] = None,
+        tok_per_sec: Optional[float] = None,
+        system: Optional[str] = None,
+        machine: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Queries GET <base_url>/api/ps with short timeout and safe fallback for non-Ollama servers."""
+        from core.config import normalize_local_llm_profile
+
+        active_prof, _ = self._get_active_local_profile()
+        eff_prof = normalize_local_llm_profile(profile) if profile is not None else active_prof
+        ps_url = f"{self.base_url}/api/ps"
+        kwargs = build_httpx_client_kwargs(self._proxy_mode, ps_url, max(0.2, float(timeout)))
+        if self.is_local:
+            kwargs["trust_env"] = False
+        ps_payload: Optional[Dict[str, Any]] = None
+        try:
+            async with httpx.AsyncClient(**kwargs) as client:
+                resp = await client.get(ps_url)
+                if resp.status_code == 200:
+                    parsed = resp.json()
+                    if isinstance(parsed, dict):
+                        ps_payload = parsed
+        except Exception as exc:
+            logging.debug(f"[OLLAMA] /api/ps unavailable at {ps_url}: {exc}")
+
+        info = analyze_ollama_ps_placement(
+            ps_payload,
+            model_name=model,
+            profile=eff_prof,
+            tok_per_sec=tok_per_sec,
+            system=system,
+            machine=machine,
+        )
+        self.last_placement_info = info
+        return info
+
+    async def _finalize_placement_telemetry(
+        self,
+        model: str,
+        *,
+        duration_ms: int,
+        eval_count: Optional[Any] = None,
+        eval_duration_ns: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        tok_s = _compute_tok_per_sec(eval_count, eval_duration_ns, duration_ms)
+        placement = await self.inspect_model_placement(model=model, timeout=1.5, tok_per_sec=tok_s)
+        meta = {
+            "model": model,
+            "local_llm_profile": placement.get("profile"),
+            "vram_placement": placement.get("placement"),
+            "vram_placement_label": placement.get("status_label"),
+            "vram_ratio": placement.get("vram_ratio"),
+            "ram_ratio": placement.get("ram_ratio"),
+            "unified_memory": placement.get("unified_memory"),
+            "tok_per_sec": placement.get("tok_per_sec"),
+            "placement_hint": placement.get("hint"),
+        }
+        speed_txt = f" speed={tok_s:.1f}tok/s" if tok_s is not None else ""
+        log_local_llm(
+            "INFO",
+            f"[Ollama] Размещение {model}: {placement.get('status_label')}{speed_txt} (profile={placement.get('profile')})",
+            meta=meta,
+        )
+        if placement.get("hint"):
+            log_local_llm("WARN", f"[Ollama] {placement['hint']}", meta=meta)
+        return meta
 
     async def unload_model(self, model: str) -> bool:
         """Unloads a model from Ollama VRAM immediately by sending keep_alive=0."""
@@ -617,13 +930,20 @@ class OllamaDriver(BaseDriver):
         )
         log_local_llm("INFO", f"[Ollama] Старт генерации (/api/chat) model={chosen_model}")
         try:
-            async with self._semaphore:
+            async with self._get_effective_semaphore():
                 async with httpx.AsyncClient(**kwargs) as client:
                     r = await client.post(chat_url, json=payload)
                     r.raise_for_status()
                     data = r.json()
                     dur_ms = int((time.monotonic() - t0) * 1000)
                     eval_cnt = data.get("eval_count")
+                    eval_dur_ns = data.get("eval_duration")
+                    placement_meta = await self._finalize_placement_telemetry(
+                        chosen_model,
+                        duration_ms=dur_ms,
+                        eval_count=eval_cnt,
+                        eval_duration_ns=eval_dur_ns,
+                    )
                     tok_part = f" tokens={eval_cnt}" if eval_cnt is not None else ""
                     log_local_llm("INFO", f"[Ollama] Готово model={chosen_model} duration={dur_ms}ms{tok_part}")
                     msg = data.get("message") or {}
@@ -641,6 +961,7 @@ class OllamaDriver(BaseDriver):
                             error=f"LLM refusal: {refusal_msg}",
                             tokens=eval_cnt,
                             model=chosen_model,
+                            metadata=placement_meta,
                         )
                         raise LocalLLMRefusalError(refusal_msg)
                     if min_useful_chars > 0 and len(out_txt) < min_useful_chars and not _has_code_markers(out_txt):
@@ -653,6 +974,7 @@ class OllamaDriver(BaseDriver):
                             error=err_short,
                             tokens=eval_cnt,
                             model=chosen_model,
+                            metadata=placement_meta,
                         )
                         raise RuntimeError(err_short)
                     _inspect_ollama_finish(
@@ -662,6 +984,7 @@ class OllamaDriver(BaseDriver):
                         response_text=out_txt,
                         tokens=eval_cnt,
                         model=chosen_model,
+                        metadata=placement_meta,
                     )
                     return out_txt
         except LocalLLMRefusalError:
@@ -879,51 +1202,73 @@ class OllamaDriver(BaseDriver):
         t0 = time.monotonic()
         insp_id = _inspect_ollama_start(chosen_model, prompt_for_log, stage=stage, role_tag=role_tag)
         try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                r = await client.post(chat_url, json=payload)
-                r.raise_for_status()
-                data = r.json()
-                dur_ms = int((time.monotonic() - t0) * 1000)
-                eval_cnt = data.get("eval_count")
-                msg = data.get("message") or {}
-                content = str(msg.get("content") or "").strip()
-                tcs = self._normalize_ollama_tool_calls(msg.get("tool_calls"))
-                if not tcs and allowed_tool_names and content:
-                    extracted = self._extract_tool_calls_from_text(content, allowed_tool_names)
-                    if extracted:
-                        _inspect_ollama_finish(insp_id, "done", dur_ms, response_text=content, tokens=eval_cnt)
-                        return "", extracted
-                if not tcs:
-                    refusal_msg = detect_llm_refusal(content)
-                    if refusal_msg:
-                        _inspect_ollama_finish(
-                            insp_id,
-                            "refusal",
-                            dur_ms,
-                            response_text=content,
-                            error=f"LLM refusal: {refusal_msg}",
-                            tokens=eval_cnt,
-                        )
-                        raise LocalLLMRefusalError(refusal_msg)
-                    if min_useful_chars > 0 and len(content) < min_useful_chars and not _has_code_markers(content):
-                        err_short = f"Ответ локальной модели слишком короткий ({len(content)} < {min_useful_chars} симв.) без кода"
-                        _inspect_ollama_finish(
-                            insp_id,
-                            "error",
-                            dur_ms,
-                            response_text=content,
-                            error=err_short,
-                            tokens=eval_cnt,
-                        )
-                        raise RuntimeError(err_short)
-                _inspect_ollama_finish(
-                    insp_id,
-                    "done",
-                    dur_ms,
-                    response_text=content or json.dumps(tcs or [], ensure_ascii=False),
-                    tokens=eval_cnt,
-                )
-                return content, tcs
+            async with self._get_effective_semaphore():
+                async with httpx.AsyncClient(**kwargs) as client:
+                    r = await client.post(chat_url, json=payload)
+                    r.raise_for_status()
+                    data = r.json()
+                    dur_ms = int((time.monotonic() - t0) * 1000)
+                    eval_cnt = data.get("eval_count")
+                    eval_dur_ns = data.get("eval_duration")
+                    placement_meta = await self._finalize_placement_telemetry(
+                        chosen_model,
+                        duration_ms=dur_ms,
+                        eval_count=eval_cnt,
+                        eval_duration_ns=eval_dur_ns,
+                    )
+                    msg = data.get("message") or {}
+                    content = str(msg.get("content") or "").strip()
+                    tcs = self._normalize_ollama_tool_calls(msg.get("tool_calls"))
+                    if not tcs and allowed_tool_names and content:
+                        extracted = self._extract_tool_calls_from_text(content, allowed_tool_names)
+                        if extracted:
+                            _inspect_ollama_finish(
+                                insp_id,
+                                "done",
+                                dur_ms,
+                                response_text=content,
+                                tokens=eval_cnt,
+                                model=chosen_model,
+                                metadata=placement_meta,
+                            )
+                            return "", extracted
+                    if not tcs:
+                        refusal_msg = detect_llm_refusal(content)
+                        if refusal_msg:
+                            _inspect_ollama_finish(
+                                insp_id,
+                                "refusal",
+                                dur_ms,
+                                response_text=content,
+                                error=f"LLM refusal: {refusal_msg}",
+                                tokens=eval_cnt,
+                                model=chosen_model,
+                                metadata=placement_meta,
+                            )
+                            raise LocalLLMRefusalError(refusal_msg)
+                        if min_useful_chars > 0 and len(content) < min_useful_chars and not _has_code_markers(content):
+                            err_short = f"Ответ локальной модели слишком короткий ({len(content)} < {min_useful_chars} симв.) без кода"
+                            _inspect_ollama_finish(
+                                insp_id,
+                                "error",
+                                dur_ms,
+                                response_text=content,
+                                error=err_short,
+                                tokens=eval_cnt,
+                                model=chosen_model,
+                                metadata=placement_meta,
+                            )
+                            raise RuntimeError(err_short)
+                    _inspect_ollama_finish(
+                        insp_id,
+                        "done",
+                        dur_ms,
+                        response_text=content or json.dumps(tcs or [], ensure_ascii=False),
+                        tokens=eval_cnt,
+                        model=chosen_model,
+                        metadata=placement_meta,
+                    )
+                    return content, tcs
         except LocalLLMRefusalError:
             raise
         except Exception as exc:
@@ -967,67 +1312,77 @@ class OllamaDriver(BaseDriver):
         ttft_ms: Optional[int] = None
         token_chunks = 0
         eval_count: Optional[int] = None
+        eval_duration_ns: Optional[int] = None
         stream_collected: List[str] = []
         insp_id = _inspect_ollama_start(chosen_model, prompt_for_log, stage="local_gpu_stream")
         log_local_llm("INFO", f"[Ollama] Старт стрима (/api/chat) model={chosen_model}")
         try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                async with client.stream("POST", chat_url, json=payload) as response:
-                    response.raise_for_status()
-                    async for line in response.aiter_lines():
-                        if not line:
-                            continue
-                        try:
-                            chunk = json.loads(line)
-                        except Exception:
-                            continue
-                        if chunk.get("eval_count") is not None:
-                            eval_count = chunk.get("eval_count")
-                        msg = chunk.get("message") or {}
-                        raw_tcs = msg.get("tool_calls")
-                        if raw_tcs:
-                            if ttft_ms is None:
-                                ttft_ms = int((time.monotonic() - t0) * 1000)
-                            norm_tcs = self._normalize_ollama_tool_calls(raw_tcs, start_index=tc_index)
-                            if norm_tcs:
-                                if text_buffer:
-                                    yield text_buffer
-                                    text_buffer = ""
-                                buffering_state = "passthrough"
-                                tc_index += len(norm_tcs)
-                                yield {"__zca_tool_calls__": norm_tcs}
-                        token = msg.get("content") or ""
-                        if token:
-                            if ttft_ms is None:
-                                ttft_ms = int((time.monotonic() - t0) * 1000)
-                            token_chunks += 1
-                            stream_collected.append(token)
-                            if buffering_state == "passthrough":
-                                yield token
-                            elif buffering_state == "buffering":
-                                text_buffer += token
-                            else:
-                                text_buffer += token
-                                stripped_start = text_buffer.lstrip()
-                                if stripped_start:
-                                    low = stripped_start.lower()
-                                    if (
-                                        stripped_start.startswith("{")
-                                        or stripped_start.startswith("[")
-                                        or low.startswith("<tool_call>")
-                                        or stripped_start.startswith("```")
-                                    ):
-                                        buffering_state = "buffering"
-                                    elif "<tool_call>".startswith(low) or "```".startswith(stripped_start):
-                                        pass
-                                    else:
-                                        buffering_state = "passthrough"
+            async with self._get_effective_semaphore():
+                async with httpx.AsyncClient(**kwargs) as client:
+                    async with client.stream("POST", chat_url, json=payload) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if not line:
+                                continue
+                            try:
+                                chunk = json.loads(line)
+                            except Exception:
+                                continue
+                            if chunk.get("eval_count") is not None:
+                                eval_count = chunk.get("eval_count")
+                            if chunk.get("eval_duration") is not None:
+                                eval_duration_ns = chunk.get("eval_duration")
+                            msg = chunk.get("message") or {}
+                            raw_tcs = msg.get("tool_calls")
+                            if raw_tcs:
+                                if ttft_ms is None:
+                                    ttft_ms = int((time.monotonic() - t0) * 1000)
+                                norm_tcs = self._normalize_ollama_tool_calls(raw_tcs, start_index=tc_index)
+                                if norm_tcs:
+                                    if text_buffer:
                                         yield text_buffer
                                         text_buffer = ""
-                        if chunk.get("done", False):
-                            break
+                                    buffering_state = "passthrough"
+                                    tc_index += len(norm_tcs)
+                                    yield {"__zca_tool_calls__": norm_tcs}
+                            token = msg.get("content") or ""
+                            if token:
+                                if ttft_ms is None:
+                                    ttft_ms = int((time.monotonic() - t0) * 1000)
+                                token_chunks += 1
+                                stream_collected.append(token)
+                                if buffering_state == "passthrough":
+                                    yield token
+                                elif buffering_state == "buffering":
+                                    text_buffer += token
+                                else:
+                                    text_buffer += token
+                                    stripped_start = text_buffer.lstrip()
+                                    if stripped_start:
+                                        low = stripped_start.lower()
+                                        if (
+                                            stripped_start.startswith("{")
+                                            or stripped_start.startswith("[")
+                                            or low.startswith("<tool_call>")
+                                            or stripped_start.startswith("```")
+                                        ):
+                                            buffering_state = "buffering"
+                                        elif "<tool_call>".startswith(low) or "```".startswith(stripped_start):
+                                            pass
+                                        else:
+                                            buffering_state = "passthrough"
+                                            yield text_buffer
+                                            text_buffer = ""
+                            if chunk.get("done", False):
+                                break
             dur_ms = int((time.monotonic() - t0) * 1000)
             tok_total = eval_count if eval_count is not None else token_chunks
+            placement_meta = await self._finalize_placement_telemetry(
+                chosen_model,
+                duration_ms=dur_ms,
+                eval_count=tok_total,
+                eval_duration_ns=eval_duration_ns,
+            )
             _inspect_ollama_finish(
                 insp_id,
                 "done",
@@ -1035,6 +1390,7 @@ class OllamaDriver(BaseDriver):
                 response_text="".join(stream_collected),
                 tokens=tok_total,
                 model=chosen_model,
+                metadata=placement_meta,
             )
             log_local_llm(
                 "INFO",
@@ -1081,27 +1437,45 @@ class OllamaDriver(BaseDriver):
         insp_id = _inspect_ollama_start(chosen_model, prompt, stage="local_gpu_stream")
         collected: List[str] = []
         eval_cnt: Optional[int] = None
+        eval_dur_ns: Optional[int] = None
         try:
-            async with httpx.AsyncClient(**kwargs) as client:
-                async with client.stream("POST", chat_url, json=payload) as response:
-                    response.raise_for_status()
-                    async for line in response.aiter_lines():
-                        if line:
-                            try:
-                                chunk = json.loads(line)
-                                if chunk.get("eval_count") is not None:
-                                    eval_cnt = chunk.get("eval_count")
-                                msg = chunk.get("message") or {}
-                                token = msg.get("content") if isinstance(msg, dict) else chunk.get("response", "")
-                                if token:
-                                    collected.append(token)
-                                    yield token
-                                if chunk.get("done", False):
-                                    break
-                            except Exception:
-                                continue
+            async with self._get_effective_semaphore():
+                async with httpx.AsyncClient(**kwargs) as client:
+                    async with client.stream("POST", chat_url, json=payload) as response:
+                        response.raise_for_status()
+                        async for line in response.aiter_lines():
+                            if line:
+                                try:
+                                    chunk = json.loads(line)
+                                    if chunk.get("eval_count") is not None:
+                                        eval_cnt = chunk.get("eval_count")
+                                    if chunk.get("eval_duration") is not None:
+                                        eval_dur_ns = chunk.get("eval_duration")
+                                    msg = chunk.get("message") or {}
+                                    token = msg.get("content") if isinstance(msg, dict) else chunk.get("response", "")
+                                    if token:
+                                        collected.append(token)
+                                        yield token
+                                    if chunk.get("done", False):
+                                        break
+                                except Exception:
+                                    continue
             dur_ms = int((time.monotonic() - t0) * 1000)
-            _inspect_ollama_finish(insp_id, "done", dur_ms, response_text="".join(collected), tokens=eval_cnt, model=chosen_model)
+            placement_meta = await self._finalize_placement_telemetry(
+                chosen_model,
+                duration_ms=dur_ms,
+                eval_count=eval_cnt,
+                eval_duration_ns=eval_dur_ns,
+            )
+            _inspect_ollama_finish(
+                insp_id,
+                "done",
+                dur_ms,
+                response_text="".join(collected),
+                tokens=eval_cnt,
+                model=chosen_model,
+                metadata=placement_meta,
+            )
         except Exception as exc:
             dur_ms = int((time.monotonic() - t0) * 1000)
             _inspect_ollama_finish(insp_id, "error", dur_ms, error=str(exc), model=chosen_model)

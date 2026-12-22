@@ -105,6 +105,8 @@ function escapeHtml(str) {
 }
 
 function showToast(message, type = 'info') {
+  updateBottomActivityBar(message, type === 'err' ? 'error' : (type === 'success' ? 'ok' : 'info'));
+  if (document.body && document.body.dataset.uiMode === 'simple') return;
   const container = document.getElementById('toast-container');
   if (!container) return;
   const toast = document.createElement('div');
@@ -487,13 +489,21 @@ async function fetchWebSessions() {
       const contourLabel = escapeHtml(s.contour || s.channel || s.account || 'google:gemini-web');
       const roleBadge = s.role_tag ? `<span class="mini-badge indigo">[${escapeHtml(s.role_tag)}]</span> ` : '';
       const depBadge = s.deprecated ? ' <span class="mini-badge amber">deprecated</span>' : '';
+      let placementBadge = '';
+      if (s.vram_placement_label) {
+        const plCls = s.vram_placement === 'gpu' || s.vram_placement === 'unified_memory'
+          ? 'emerald'
+          : (s.vram_placement === 'hybrid' || s.vram_placement === 'cpu_igpu' ? 'amber' : 'slate');
+        const spdTxt = (s.tok_per_sec !== null && s.tok_per_sec !== undefined) ? ` · ${escapeHtml(s.tok_per_sec)} tok/s` : '';
+        placementBadge = ` <span class="mini-badge ${plCls}" title="${escapeHtml(s.placement_hint || '')}">${escapeHtml(s.vram_placement_label)}${spdTxt}</span>`;
+      }
       const tierBadge = (s.tier !== null && s.tier !== undefined) ? `<span class="mini-badge">Tier ${escapeHtml(s.tier)}</span> ` : '';
       const routeStageBadge = s.route_stage ? `<span class="mini-badge indigo" title="${escapeHtml(s.route_reason || '')}">${escapeHtml(s.route_stage)}</span> ` : '';
       const tokPart = (s.tokens !== null && s.tokens !== undefined) ? ` · ${escapeHtml(s.tokens)}t` : '';
       const modelClean = escapeHtml(s.model || '');
       return `<tr id="ws-row-${escapeHtml(s.request_id)}" style="cursor:pointer;" onclick="toggleWebSessionDetail('${escapeHtml(s.request_id)}')">
         <td style="font-family:var(--font-mono);font-size:11.5px;">${escapeHtml(ts)}</td>
-        <td><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">${roleBadge}<span style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-primary);">${modelClean}</span><span style="color:var(--text-muted);">·</span><span class="mini-badge">${contourLabel}</span>${depBadge}</div></td>
+        <td><div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">${roleBadge}<span style="font-size:11.5px;font-family:var(--font-mono);color:var(--text-primary);">${modelClean}</span><span style="color:var(--text-muted);">·</span><span class="mini-badge">${contourLabel}</span>${depBadge}${placementBadge}</div></td>
         <td>${routeStageBadge}${tierBadge}<span class="model-chip">${escapeHtml(s.stage || 'bridge')}</span>${(s.extracted_files && s.extracted_files.length) ? `<div style="font-size:10.5px;color:var(--text-muted);margin-top:2px;">${escapeHtml(s.extracted_files.join(', '))}</div>` : ''}</td>
         <td style="font-family:var(--font-mono);font-size:11.5px;">${escapeHtml(s.prompt_chars)} → ${escapeHtml(s.response_chars)}${tokPart}</td>
         <td style="font-family:var(--font-mono);">${escapeHtml(s.duration_ms)} ms</td>
@@ -1759,7 +1769,7 @@ function renderLogsStatusBar(data) {
     if (!ol.online) {
       vramEl.textContent = 'Локальный сервер не запущен';
     } else if (loaded.length) {
-      vramEl.textContent = `В VRAM: ${loaded.map(m => m.name).join(', ')}`;
+      vramEl.textContent = `В памяти: ${loaded.map(m => m.status_label ? `${m.name} [${m.status_label}]` : m.name).join(', ')}`;
     } else {
       const inst = Array.isArray(ol.installed_models) ? ol.installed_models.length : 0;
       vramEl.textContent = inst ? `Готов (моделей: ${inst}, VRAM свободна)` : 'Онлайн (нет моделей в VRAM)';
@@ -2036,6 +2046,12 @@ async function fetchSystemStatus() {
       if (typeof data.local_llm_enabled === 'boolean') {
         applyLocalLlmUI(data.local_llm_enabled, data.local_llm_status);
       }
+      if (data.local_llm_profile) {
+        applyLocalLlmProfileUI(data.local_llm_profile, data.local_llm_eco_num_ctx);
+      }
+      if (data.ollama) {
+        applyLocalLlmPlacementUI(data.ollama);
+      }
       if (typeof data.antigravity_enabled === 'boolean') {
         applyAntigravityUI(data.antigravity_enabled, data.antigravity_status, data.ide_auto_connect_policy);
       }
@@ -2296,6 +2312,9 @@ async function loadPersistedSettings() {
       }
     }
     applyLocalLlmUI(Boolean(d.local_llm_enabled), d.local_llm_enabled ? undefined : 'disabled_by_user');
+    if (d.local_llm_profile) {
+      applyLocalLlmProfileUI(d.local_llm_profile, d.local_llm_eco_num_ctx);
+    }
     if (typeof d.antigravity_enabled === 'boolean') {
       applyAntigravityUI(d.antigravity_enabled, d.antigravity_status, d.ide_auto_connect_policy);
     }
@@ -2375,6 +2394,81 @@ async function toggleLocalLlmEnabled(enabled) {
     applyLocalLlmUI(!targetState);
     showToast('Ошибка переключения локальной LLM: ' + err.message, 'err');
   }
+}
+
+function applyLocalLlmProfileUI(profile, ecoNumCtx) {
+  const norm = ['auto', 'eco', 'performance'].includes(String(profile || '').toLowerCase())
+    ? String(profile).toLowerCase()
+    : 'auto';
+  state.localLlmProfile = norm;
+  const s1 = document.getElementById('local-llm-profile-select');
+  if (s1 && document.activeElement !== s1) s1.value = norm;
+  const s2 = document.getElementById('setting-local-llm-profile');
+  if (s2 && document.activeElement !== s2) s2.value = norm;
+  const ctxInput = document.getElementById('setting-local-llm-eco-ctx');
+  if (ctxInput && ecoNumCtx !== undefined && ecoNumCtx !== null && document.activeElement !== ctxInput) {
+    ctxInput.value = String(ecoNumCtx);
+  }
+}
+
+function applyLocalLlmPlacementUI(ollamaObj) {
+  const badge = document.getElementById('local-llm-placement-badge');
+  const hintEl = document.getElementById('local-llm-placement-hint');
+  if (!ollamaObj || typeof ollamaObj !== 'object') return;
+  const pl = ollamaObj.placement || ollamaObj.last_placement || null;
+  if (badge) {
+    if (!ollamaObj.online || ollamaObj.disabled_by_user || !pl || !pl.status_label || pl.placement === 'idle') {
+      badge.classList.add('hidden');
+      badge.textContent = '';
+    } else {
+      const cls = (pl.placement === 'gpu' || pl.placement === 'unified_memory')
+        ? 'emerald'
+        : (pl.placement === 'hybrid' || pl.placement === 'cpu_igpu' ? 'amber' : 'slate');
+      const spd = (pl.tok_per_sec !== null && pl.tok_per_sec !== undefined) ? ` · ${pl.tok_per_sec} tok/s` : '';
+      const modPrefix = pl.model ? `${pl.model}: ` : '';
+      badge.textContent = `${modPrefix}${pl.status_label}${spd}`;
+      badge.className = `mini-badge ${cls}`;
+    }
+  }
+  if (hintEl) {
+    const hintText = ollamaObj.placement_hint || (pl && pl.hint) || '';
+    if (hintText) {
+      hintEl.textContent = hintText;
+      hintEl.classList.remove('hidden');
+    } else {
+      hintEl.textContent = '';
+      hintEl.classList.add('hidden');
+    }
+  }
+}
+
+async function setLocalLlmProfile(profile, ecoNumCtx) {
+  const norm = String(profile || 'auto').toLowerCase();
+  const payload = { profile: norm };
+  if (ecoNumCtx !== undefined && ecoNumCtx !== null) {
+    payload.eco_num_ctx = Number(ecoNumCtx);
+  }
+  try {
+    const res = await fetch('/v1/ui/local-llm/profile', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+    const d = await res.json();
+    if (!res.ok || d.ok === false) throw new Error(d.error || d.detail || `HTTP ${res.status}`);
+    applyLocalLlmProfileUI(d.local_llm_profile, d.local_llm_eco_num_ctx);
+    const labelMap = { auto: 'Авто', eco: 'Бережный (eco)', performance: 'Максимум (performance)' };
+    showToast(`Профиль локальной LLM: ${labelMap[d.local_llm_profile] || d.local_llm_profile}`, 'success');
+    fetchSystemStatus();
+  } catch (err) {
+    showToast('Ошибка смены профиля локальной LLM: ' + err.message, 'err');
+  }
+}
+
+async function saveLocalLlmEcoCtx(rawVal) {
+  const parsed = Number(rawVal);
+  const clamped = Number.isFinite(parsed) ? Math.max(512, Math.min(32768, Math.round(parsed))) : 4096;
+  await setLocalLlmProfile(state.localLlmProfile || 'auto', clamped);
 }
 
 function applyAntigravityUI(enabled, statusLabel, policy) {
@@ -3314,6 +3408,42 @@ function renderBridgeUsage() {
   }
 }
 
+async function refreshWebModelsAndCatalog() {
+  const btn = document.getElementById('btn-discover-web-models');
+  const prevLabel = btn ? btn.textContent : 'Обновить модели';
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Обновление...';
+  }
+  try {
+    const res = await fetch('/v1/ui/models/discover-web', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_catalog: true }),
+    });
+    const d = await res.json();
+    const found = Array.isArray(d.discovered) ? d.discovered : [];
+    const cat = d.catalog || {};
+    const errs = Array.isArray(d.errors) ? d.errors : [];
+    if (found.length) {
+      showToast(`Найдено веб-моделей: ${found.length} (${found.slice(0, 4).join(', ')})`, 'success');
+    } else if (cat.ok) {
+      showToast(`Каталог обновлён (${cat.models_count || 0} моделей). CDP: ${errs[0] || 'нет новых моделей'}`, 'info');
+    } else {
+      showToast(`Список оставлен из кэша. ${errs[0] || cat.error || 'CDP и каталог недоступны'}`, 'warn');
+    }
+    fetchAccountsAndModels();
+    fetchSystemStatus();
+  } catch (e) {
+    showToast('Ошибка обновления моделей: ' + e.message, 'err');
+  } finally {
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = prevLabel;
+    }
+  }
+}
+
 async function refreshBridgeUsage() {
   const btn = document.getElementById('btn-refresh-bridge-usage');
   if (btn) btn.disabled = true;
@@ -3984,21 +4114,47 @@ function renderHardwareManual(hw) {
   box.textContent = `GPU: ${hw.gpu_name || '—'} · VRAM: ${hw.vram_gb || 0} GB · RAM: ${hw.ram_gb || 0} GB · Рекомендация: ${hw.recommended_model || 'qwen2.5-coder:14b'}`;
 }
 
+function isAutoUpdateEnabled() {
+  try {
+    const v = localStorage.getItem('zca_auto_update');
+    return v === null ? true : v === '1';
+  } catch (e) {
+    return true;
+  }
+}
+
+function toggleAutoUpdateEnabled(enabled) {
+  try {
+    localStorage.setItem('zca_auto_update', enabled ? '1' : '0');
+  } catch (e) {}
+  if (typeof updateBottomActivityBar === 'function') {
+    updateBottomActivityBar(enabled ? 'Автообновление с GitHub включено' : 'Автообновление с GitHub отключено', 'info');
+  }
+}
+
 async function checkUpdates(opts = {}) {
   const line = document.getElementById('update-status-line');
+  const autoBox = document.getElementById('setting-auto-update-enabled');
+  if (autoBox) autoBox.checked = isAutoUpdateEnabled();
+  if (opts.autoPrompt && !isAutoUpdateEnabled()) return;
   try {
     const res = await fetch('/v1/ui/updates/check');
     if (!res.ok) return;
     const data = await res.json();
     latestUpdateData = data;
-    if (data.update_available) {
+    const hasUpdate = Boolean(data.has_update || data.update_available);
+    const currVer = data.current_version || data.version || '1.6.1';
+    if (hasUpdate) {
       if (line) {
-        line.innerHTML = `Доступна v${escapeHtml(data.latest_version || '')}`;
+        line.innerHTML = `Доступна новая версия v${escapeHtml(data.latest_version || '')} на GitHub`;
         line.classList.remove('hidden');
       }
-      if (!opts.autoPrompt) openUpdateModal(data);
+      if (typeof updateBottomActivityBar === 'function') {
+        updateBottomActivityBar(`Доступно обновление v${data.latest_version || ''} с GitHub`, 'info');
+      }
+      openUpdateModal(data);
     } else if (!opts.autoPrompt) {
-      showToast(`Установлена актуальная версия v${data.current_version || '1.4.0'}`, 'success');
+      showToast(`Установлена актуальная версия v${currVer}`, 'success');
     }
   } catch (e) {}
 }
@@ -4008,11 +4164,16 @@ function openUpdateModal(data) {
   if (!d) return;
   const m = document.getElementById('modal-update');
   if (!m) return;
-  document.getElementById('update-modal-curr-ver').textContent = `v${d.current_version || '1.2.0'}`;
-  document.getElementById('update-modal-new-ver').textContent = `v${d.latest_version || '1.2.0'}`;
+  document.getElementById('update-modal-curr-ver').textContent = `v${d.current_version || d.version || '1.6.1'}`;
+  document.getElementById('update-modal-new-ver').textContent = `v${d.latest_version || d.version || '1.6.1'}`;
   document.getElementById('update-modal-notes-box').textContent = d.release_notes || 'Исправления и улучшения стабильности.';
   const manualBtn = document.getElementById('btn-manual-download');
   if (manualBtn && d.download_url) manualBtn.href = d.download_url;
+  const installBtn = document.getElementById('btn-inapp-update');
+  if (installBtn) {
+    installBtn.disabled = false;
+    installBtn.textContent = 'Обновить сейчас';
+  }
   m.classList.remove('hidden');
 }
 
@@ -4022,25 +4183,57 @@ function closeUpdateModal() {
 
 async function installUpdateNow() {
   const cont = document.getElementById('update-progress-container');
+  const installBtn = document.getElementById('btn-inapp-update');
   if (cont) cont.classList.remove('hidden');
+  if (installBtn) {
+    installBtn.disabled = true;
+    installBtn.textContent = 'Обновление...';
+  }
   try {
-    await fetch('/v1/system/update/install', {
+    const startRes = await fetch('/v1/system/update/install', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ download_url: latestUpdateData?.download_url || '' }),
+      body: JSON.stringify({
+        download_url: latestUpdateData?.download_url || '',
+        sha256_digest: latestUpdateData?.sha256_digest || '',
+      }),
     });
+    const startData = startRes.ok ? await startRes.json().catch(() => ({})) : { status: 'error', message: `HTTP ${startRes.status}` };
+    if (startData.status === 'error') {
+      document.getElementById('update-progress-label').textContent = startData.message || 'Ошибка обновления';
+      if (installBtn) {
+        installBtn.disabled = false;
+        installBtn.textContent = 'Повторить';
+      }
+      return;
+    }
     if (updatePollTimer) clearInterval(updatePollTimer);
     updatePollTimer = setInterval(async () => {
-      const pRes = await fetch('/v1/system/update/progress');
-      if (!pRes.ok) return;
-      const p = await pRes.json();
-      const pct = Math.round(p.progress || 0);
-      document.getElementById('update-progress-pct').textContent = `${pct}%`;
-      document.getElementById('update-progress-bar').style.width = `${pct}%`;
-      document.getElementById('update-progress-label').textContent = p.status || 'Загрузка...';
-      if (pct >= 100 || p.done) clearInterval(updatePollTimer);
-    }, 800);
-  } catch (e) {}
+      try {
+        const pRes = await fetch('/v1/system/update/progress');
+        if (!pRes.ok) return;
+        const p = await pRes.json();
+        const pct = Math.round(p.percent !== undefined ? p.percent : (p.progress || 0));
+        document.getElementById('update-progress-pct').textContent = `${pct}%`;
+        document.getElementById('update-progress-bar').style.width = `${pct}%`;
+        document.getElementById('update-progress-label').textContent = p.message || p.status || 'Загрузка...';
+        if (p.status === 'error') {
+          clearInterval(updatePollTimer);
+          if (installBtn) {
+            installBtn.disabled = false;
+            installBtn.textContent = 'Повторить';
+          }
+        } else if (pct >= 100 || p.done || p.status === 'applying') {
+          clearInterval(updatePollTimer);
+        }
+      } catch (e) {}
+    }, 600);
+  } catch (e) {
+    if (installBtn) {
+      installBtn.disabled = false;
+      installBtn.textContent = 'Обновить сейчас';
+    }
+  }
 }
 
 function openUninstallModal() {
@@ -4173,6 +4366,7 @@ window.addEventListener('DOMContentLoaded', () => {
   renderMiniCharts();
   initOrchResizer();
   initTraceResizer();
+  initUiRedesignV161();
   try {
     const polOpen = localStorage.getItem('zca_policies_open') === 'true';
     togglePoliciesAccordion(polOpen);
@@ -4197,7 +4391,260 @@ window.addEventListener('DOMContentLoaded', () => {
   loadOrchestrationConfig();
 
   setInterval(fetchSystemStatus, 4000);
+  setInterval(refreshSimpleDashboard, 4000);
   setInterval(tickQuotaCountdowns, 1000);
+  setTimeout(refreshSimpleDashboard, 400);
   setTimeout(drawConnections, 80);
   setTimeout(() => checkUpdates({ autoPrompt: true }), 2000);
 });
+
+// ------------------------------------------------------------------------
+// v1.6.1 UX Redesign: Dual Themes, Simple ("Watch & Enjoy") / Advanced Mode
+// ------------------------------------------------------------------------
+let _simpleDiffOpenFile = null;
+let _simpleDashboardBusy = false;
+
+function applyTheme(theme) {
+  const norm = theme === 'dark' ? 'dark' : 'light';
+  document.documentElement.dataset.theme = norm;
+  if (document.body) document.body.dataset.theme = norm;
+  const icon = document.getElementById('theme-toggle-icon');
+  if (icon) icon.textContent = norm === 'dark' ? '☀️' : '🌙';
+  try { localStorage.setItem('zca_theme', norm); } catch (e) {}
+}
+
+function toggleTheme() {
+  const cur = (document.body && document.body.dataset.theme) || 'light';
+  applyTheme(cur === 'dark' ? 'light' : 'dark');
+}
+
+function setUiMode(mode) {
+  const norm = mode === 'advanced' ? 'advanced' : 'simple';
+  if (document.body) document.body.dataset.uiMode = norm;
+  document.querySelectorAll('#ui-mode-switch .ui-mode-btn').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.uiMode === norm);
+  });
+  const moreDet = document.getElementById('nav-more-details');
+  if (moreDet) moreDet.open = (norm === 'advanced');
+  try { localStorage.setItem('zca_ui_mode', norm); } catch (e) {}
+  if (norm === 'advanced' && state.activeView === 'orchestrator') {
+    requestAnimationFrame(drawConnections);
+  } else if (norm === 'simple') {
+    refreshSimpleDashboard();
+  }
+}
+
+function updateBottomActivityBar(message, status = 'idle') {
+  const msgEl = document.getElementById('activity-bottom-msg');
+  const dotEl = document.getElementById('activity-bottom-dot');
+  const timeEl = document.getElementById('activity-bottom-time');
+  if (msgEl && message) msgEl.textContent = String(message);
+  if (dotEl) {
+    dotEl.className = 'dot ' + (status === 'error' ? 'error' : (status === 'running' ? 'running' : (status === 'ok' ? 'active' : 'idle')));
+  }
+  if (timeEl) {
+    timeEl.textContent = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  }
+}
+
+async function runSimplePrompt(ev) {
+  if (ev && ev.preventDefault) ev.preventDefault();
+  const simpleInp = document.getElementById('simple-prompt-input');
+  const text = simpleInp ? simpleInp.value.trim() : '';
+  if (!text) {
+    updateBottomActivityBar('Введите задачу для запуска конвейера', 'info');
+    return;
+  }
+  const mainInp = document.getElementById('prompt-input');
+  if (mainInp) mainInp.value = text;
+  updateBottomActivityBar(`Запуск: ${text.slice(0, 80)}`, 'running');
+  if (typeof startRealExecution === 'function') {
+    await startRealExecution(text);
+  }
+  if (simpleInp) simpleInp.value = '';
+  setTimeout(refreshSimpleDashboard, 500);
+}
+
+async function toggleSimpleInlineDiff(filePath) {
+  const box = document.getElementById('simple-inline-diff');
+  if (!box) return;
+  if (_simpleDiffOpenFile === filePath && !box.classList.contains('hidden')) {
+    box.classList.add('hidden');
+    _simpleDiffOpenFile = null;
+    return;
+  }
+  _simpleDiffOpenFile = filePath;
+  box.classList.remove('hidden');
+  box.textContent = `Загрузка diff для ${filePath}...`;
+  try {
+    const res = await fetch(`/v1/ui/pipeline/live?workspace_dir=.&max_diff_chars=4000`);
+    const d = await res.json();
+    const diffTxt = d && d.diff && d.diff.diff ? d.diff.diff : '';
+    box.textContent = diffTxt || `Нет изменений diff для ${filePath} (или workspace не git-репозиторий).`;
+  } catch (e) {
+    box.textContent = `Не удалось получить diff: ${e.message}`;
+  }
+}
+
+function _mapStageStatusClass(stage, currentStage, overallStatus) {
+  const s = String(currentStage || '').toLowerCase();
+  const st = String(overallStatus || '').toLowerCase();
+  if (st === 'approved') return 'done';
+  if (st === 'failed' || st === 'fallback_to_ide') return 'error';
+  const order = {
+    architect: ['decompose', 'architect'],
+    executor: ['tier_0', 'execute_module', 'model_batch', 'contract_recovery'],
+    gate: ['hard_gate', 'visual_qc'],
+    audit: ['review', 'audit'],
+  };
+  const idxMap = { architect: 0, executor: 1, gate: 2, audit: 3 };
+  let activeIdx = -1;
+  for (const [k, keys] of Object.entries(order)) {
+    if (keys.some(tok => s.includes(tok))) { activeIdx = idxMap[k]; break; }
+  }
+  const myIdx = idxMap[stage];
+  if (activeIdx < 0) return '';
+  if (myIdx < activeIdx) return 'done';
+  if (myIdx === activeIdx) return 'running';
+  return '';
+}
+
+async function refreshSimpleDashboard() {
+  if (_simpleDashboardBusy) return;
+  _simpleDashboardBusy = true;
+  try {
+    const res = await fetch('/v1/ui/pipeline/live');
+    if (!res.ok) return;
+    const d = await res.json();
+
+    // 1. Local GPU KPI
+    const gpuBadge = document.getElementById('simple-gpu-badge');
+    const gpuStatus = document.getElementById('simple-gpu-status');
+    const gpuSub = document.getElementById('simple-gpu-sub');
+    const lv = d.local_vram || {};
+    if (gpuStatus) {
+      gpuStatus.textContent = state.ollamaOnline ? (lv.label || 'Ollama онлайн') : 'Ollama офлайн';
+    }
+    if (gpuBadge) {
+      gpuBadge.className = 'mini-badge ' + (state.ollamaOnline ? 'emerald' : 'slate');
+      gpuBadge.textContent = state.ollamaOnline ? 'Online' : 'Offline';
+    }
+    if (gpuSub) {
+      const tokS = lv.tok_per_sec ? `${Number(lv.tok_per_sec).toFixed(1)} tok/s` : '— tok/s';
+      const vr = lv.vram_ratio !== null && lv.vram_ratio !== undefined ? `VRAM ${Math.round(lv.vram_ratio * 100)}%` : 'VRAM / /api/ps';
+      gpuSub.textContent = `${vr} · ${tokS}`;
+    }
+
+    // 2. Browser Bridge KPI
+    const brBadge = document.getElementById('simple-bridge-badge');
+    const brStatus = document.getElementById('simple-bridge-status');
+    const brSub = document.getElementById('simple-bridge-sub');
+    const chMap = d.channel_health || {};
+    const webEntries = Object.entries(chMap).filter(([k]) => k.includes('gemini-web') || k.includes('aistudio'));
+    const cdCount = webEntries.filter(([, v]) => v && v.cooldown_active).length;
+    if (brStatus) {
+      brStatus.textContent = webEntries.length ? `${webEntries.length} узл.` : 'Готов к запуску';
+    }
+    if (brBadge) {
+      brBadge.className = 'mini-badge ' + (cdCount > 0 ? 'amber' : (webEntries.length ? 'emerald' : 'slate'));
+      brBadge.textContent = cdCount > 0 ? `Cooldown: ${cdCount}` : (webEntries.length ? 'OK' : 'Idle');
+    }
+    if (brSub) {
+      brSub.textContent = 'gemini-web · aistudio-web';
+    }
+
+    // 3. Savings KPI
+    const savVal = document.getElementById('simple-savings-value');
+    const savSub = document.getElementById('simple-savings-sub');
+    const latAvg = document.getElementById('metric-latency-avg');
+    if (savVal) savVal.textContent = `${Number(d.tokens_saved || 0).toLocaleString()} tok`;
+    if (savSub) savSub.textContent = `p50: ${latAvg ? latAvg.textContent : '—'} ms · $${Number(d.saved_usd || 0).toFixed(2)}`;
+
+    // 4. Pipeline card & stepper
+    const pidEl = document.getElementById('simple-pipe-id');
+    const pTextEl = document.getElementById('simple-pipe-status-text');
+    if (pidEl) {
+      pidEl.textContent = d.job_id || 'pipe-idle';
+      pidEl.className = 'mini-badge ' + (d.status === 'running' ? 'blue' : (d.status === 'approved' ? 'emerald' : (d.status === 'failed' || d.status === 'fallback_to_ide' ? 'rose' : 'slate')));
+    }
+    if (pTextEl) {
+      pTextEl.textContent = d.fallback_reason ? `Fallback: ${d.fallback_reason.slice(0, 90)}` : `${d.stage || 'idle'} (${d.status || 'idle'})`;
+    }
+    document.querySelectorAll('#simple-stepper .simple-step').forEach(el => {
+      const cls = _mapStageStatusClass(el.dataset.stage, d.stage, d.status);
+      el.className = 'simple-step' + (cls ? ` ${cls}` : '');
+      const dot = el.querySelector('.dot');
+      if (dot) dot.className = 'dot ' + (cls === 'done' ? 'active' : (cls === 'running' ? 'running' : (cls === 'error' ? 'error' : 'idle')));
+    });
+
+    // 5. Files list
+    const filesWrap = document.getElementById('simple-files-list');
+    const files = Array.isArray(d.active_files) ? d.active_files : [];
+    if (filesWrap && files.length) {
+      const fileState = d.status === 'approved' ? 'готово' : (d.status === 'running' ? 'в работе' : 'rework');
+      const badgeCls = d.status === 'approved' ? 'emerald' : (d.status === 'running' ? 'blue' : 'amber');
+      filesWrap.innerHTML = files.map(f => (
+        `<button type="button" class="simple-file-row" onclick="toggleSimpleInlineDiff('${escapeHtml(f)}')">`
+        + `<span>${escapeHtml(f)}</span>`
+        + `<span class="mini-badge ${badgeCls}">${fileState}</span>`
+        + `</button>`
+      )).join('');
+    }
+
+    // 6. Model Request / Response & created/edited files feed
+    const qaFeed = document.getElementById('simple-qa-feed');
+    const qaCount = document.getElementById('simple-qa-count');
+    const exchanges = Array.isArray(d.recent_exchanges) ? d.recent_exchanges : [];
+    if (qaCount) qaCount.textContent = String(exchanges.length);
+    if (qaFeed && exchanges.length) {
+      qaFeed.innerHTML = exchanges.map(ex => {
+        const st = String(ex.status || '').toLowerCase();
+        const badgeCls = st === 'done' ? 'emerald' : (st === 'started' || st === 'running' ? 'blue' : (st === 'cooldown' ? 'amber' : 'rose'));
+        const reqTxt = ex.prompt_snippet || (ex.prompt_chars ? `[${ex.prompt_chars} симв. — текст не сохранён]` : '—');
+        const respTxt = ex.error ? `Ошибка: ${ex.error}` : (ex.response_snippet || (ex.response_chars ? `[${ex.response_chars} симв. — текст не сохранён]` : 'Ожидание ответа...'));
+        const exFiles = Array.isArray(ex.extracted_files) ? ex.extracted_files : [];
+        const filesHtml = exFiles.length
+          ? `<div class="simple-qa-files"><span class="field-hint">Файлы:</span>${exFiles.map(fp => `<button type="button" class="simple-qa-file-chip" onclick="toggleSimpleInlineDiff('${escapeHtml(fp)}')">${escapeHtml(fp)}</button>`).join('')}</div>`
+          : '';
+        return (
+          `<div class="simple-qa-item">`
+          + `<div class="simple-qa-head">`
+          + `<div class="simple-qa-meta">`
+          + `<span class="mini-badge ${badgeCls}">${escapeHtml(ex.status || '—')}</span>`
+          + `<strong>${escapeHtml(ex.model || '—')}</strong>`
+          + `<span class="field-hint">${escapeHtml(ex.channel || '')}${ex.stage ? ' · ' + escapeHtml(ex.stage) : ''}</span>`
+          + `</div>`
+          + `<span class="field-hint">${Number(ex.duration_ms || 0)} ms · ${Number(ex.prompt_chars || 0)}→${Number(ex.response_chars || 0)} симв.</span>`
+          + `</div>`
+          + `<div class="simple-qa-grid">`
+          + `<div class="simple-qa-col"><span class="simple-qa-col-label">Запрос</span><pre class="simple-qa-box">${escapeHtml(reqTxt)}</pre></div>`
+          + `<div class="simple-qa-col"><span class="simple-qa-col-label">Ответ</span><pre class="simple-qa-box">${escapeHtml(respTxt)}</pre></div>`
+          + `</div>`
+          + filesHtml
+          + `</div>`
+        );
+      }).join('');
+    }
+
+    // 7. Thin bottom ActivityTracker bar
+    const lastErrs = Array.isArray(d.last_errors) ? d.last_errors : [];
+    if (lastErrs.length) {
+      updateBottomActivityBar(lastErrs[lastErrs.length - 1], d.status === 'running' ? 'running' : (d.status === 'approved' ? 'ok' : 'idle'));
+    }
+  } catch (e) {
+    updateBottomActivityBar('Нет связи с /v1/ui/pipeline/live', 'error');
+  } finally {
+    _simpleDashboardBusy = false;
+  }
+}
+
+function initUiRedesignV161() {
+  let savedTheme = 'light';
+  let savedMode = 'simple';
+  try {
+    savedTheme = localStorage.getItem('zca_theme') || (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+    savedMode = localStorage.getItem('zca_ui_mode') || 'simple';
+  } catch (e) {}
+  applyTheme(savedTheme);
+  setUiMode(savedMode);
+}

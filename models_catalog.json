@@ -1,0 +1,91 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-22",
+  "blocked_paid_models": [
+    "gemini-4-carbon",
+    "antigravity-preview-09-2026",
+    "genie-4"
+  ],
+  "deprecated_models": {
+    "gemini-4-argon": {
+      "sunset_date": "2026-12-15",
+      "redirect_target": "gemini-4-carbon",
+      "replacement": "gemini-4-neon",
+      "note": "Выводится из Google AI Studio 2026-12-15 с автоперенаправлением на платный gemini-4-carbon."
+    }
+  },
+  "models": {
+    "gemini-4-helium": {
+      "display_name": "Gemini 4 Helium",
+      "provider": "gemini",
+      "tier": 1,
+      "input_price": 1.25,
+      "output_price": 5.0,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemini-4-neon": {
+      "display_name": "Gemini 4 Neon",
+      "provider": "gemini",
+      "tier": 1,
+      "input_price": 1.25,
+      "output_price": 5.0,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemini-4-hydrogen": {
+      "display_name": "Gemini 4 Hydrogen",
+      "provider": "gemini",
+      "tier": 2,
+      "input_price": 1.25,
+      "output_price": 5.0,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemini-4-argon": {
+      "display_name": "Gemini 4 Argon",
+      "provider": "gemini",
+      "tier": 1,
+      "deprecated": true,
+      "replacement": "gemini-4-neon",
+      "blocked_paid": false
+    },
+    "gemini-3.8-flash": {
+      "display_name": "Gemini 3.8 Flash",
+      "provider": "gemini",
+      "tier": 3,
+      "input_price": 0.15,
+      "output_price": 0.6,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemini-3.5-flash-lite": {
+      "display_name": "Gemini 3.5 Flash Lite",
+      "provider": "gemini",
+      "tier": 4,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemini-3.1-pro-preview": {
+      "display_name": "Gemini 3.1 Pro Preview",
+      "provider": "gemini",
+      "tier": 2,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemma-4-31b-it": {
+      "display_name": "Gemma 4 31B IT",
+      "provider": "gemini",
+      "tier": 2,
+      "deprecated": false,
+      "blocked_paid": false
+    },
+    "gemma-4-26b-a4b-it": {
+      "display_name": "Gemma 4 26B A4B IT",
+      "provider": "gemini",
+      "tier": 3,
+      "deprecated": false,
+      "blocked_paid": false
+    }
+  }
+}

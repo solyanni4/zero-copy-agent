@@ -209,7 +209,7 @@ async def test_web_sessions_jsonl_persists_extracted_files_and_version(tmp_path:
     assert rows_after[-1]["request_id"] == "ws-rework"
     assert rows_after[-1]["extracted_files"] == ["app.js"]
 
-    assert __version__ == "1.5.1"
+    assert __version__ == "1.6.1"
 
 
 @pytest.mark.asyncio

@@ -230,8 +230,8 @@ def test_mesh_rejects_phantom_channel_model_pairs_and_syncs_health_cb_with_coold
     # Valid local:ollama pair is accepted cleanly under canonical key
     m.record_channel_call("local:ollama", model="ollama/qwen2.5-coder:14b", success=True, latency_ms=1100.0)
     snap_ok = m.get_channel_health_snapshot()
-    assert "local:ollama:ollama/qwen2.5-coder:14b" in snap_ok
-    assert snap_ok["local:ollama:ollama/qwen2.5-coder:14b"]["cb_state"] == "CLOSED"
+    assert "local:ollama:qwen2.5-coder:14b" in snap_ok
+    assert snap_ok["local:ollama:qwen2.5-coder:14b"]["cb_state"] == "CLOSED"
 
     # Active cooldown must sync cb_state -> OPEN both on existing entries and new contours
     m.record_channel_call("google:gemini-web", model="gemini-4-neon", success=True, latency_ms=2500.0)
@@ -295,7 +295,7 @@ async def test_pipeline_records_parse_outcome_against_actual_fallback_model(tmp_
 
     snap = m.get_channel_health_snapshot()
     assert "local:ollama:gemini-3.8-flash" not in snap
-    assert "local:ollama:ollama/qwen2.5-coder:14b" in snap
+    assert "local:ollama:qwen2.5-coder:14b" in snap
 
 
 def test_api_health_exposes_synced_channel_health_and_cooldowns(tmp_path: Path):

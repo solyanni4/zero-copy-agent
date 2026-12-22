@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>zero-copy-agent · v1.4.0</title>
+  <title>zero-copy-agent · v1.6.1</title>
   <link rel="icon" type="image/x-icon" href="/favicon.ico" />
-  <link rel="stylesheet" href="/static/styles.css?v=1.4.0-ui1" />
+  <link rel="stylesheet" href="/static/styles.css?v=1.6.1" />
 </head>
-<body>
+<body data-ui-mode="simple" data-theme="light">
   <div class="app-shell">
     <!-- ====================================================================
          ZONE 1: TOP HEADER (52px)
@@ -24,7 +24,7 @@
           </svg>
         </div>
         <span class="brand-name">zero-copy-agent</span>
-        <span class="version-badge" id="app-version-badge">v1.5.0</span>
+        <span class="version-badge" id="app-version-badge">v1.6.1</span>
       </div>
 
       <div class="header-center">
@@ -51,6 +51,15 @@
           <span id="live-activity-text">IDLE</span>
         </div>
 
+        <div class="ui-mode-switch" id="ui-mode-switch" role="radiogroup" aria-label="Режим интерфейса">
+          <button type="button" data-ui-mode="simple" onclick="setUiMode('simple')" class="ui-mode-btn active" title="Простой режим: Watch and Enjoy">Простой</button>
+          <button type="button" data-ui-mode="advanced" onclick="setUiMode('advanced')" class="ui-mode-btn" title="Продвинутый режим: граф, роли, профили и все секции">Продвинутый</button>
+        </div>
+
+        <button type="button" id="btn-theme-toggle" onclick="toggleTheme()" class="theme-toggle-btn" title="Переключить тему (светлая / тёмная)" aria-label="Переключить тему">
+          <span id="theme-toggle-icon" aria-hidden="true">🌙</span>
+        </button>
+
         <div class="window-controls">
           <button type="button" onclick="minimizeAppWindow()" class="icon-btn" title="Свернуть в трей" aria-label="Свернуть в трей">
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 12h14"/></svg>
@@ -73,12 +82,12 @@
     </div>
 
     <!-- IDE Fallback Notice Banner -->
-    <div id="ide-fallback-banner" class="status-banner hidden" style="background:#fff1f2;border-bottom:1px solid #fecdd3;color:#9f1239;padding:8px 16px;">
+    <div id="ide-fallback-banner" class="status-banner hidden ide-fallback-banner">
       <div class="status-banner-inner" style="display:flex;align-items:center;gap:8px;font-size:12.5px;font-weight:500;">
         <span class="mini-badge rose">ZCA → IDE Fallback</span>
         <span id="ide-fallback-banner-text">Конвейер ZCA исчерпал доступные каналы — генерация передана агенту IDE.</span>
       </div>
-      <button type="button" onclick="clearIdeFallbackNotice()" class="btn btn-ghost btn-sm" style="color:#9f1239;border-color:#fda4af;">Понятно</button>
+      <button type="button" onclick="clearIdeFallbackNotice()" class="btn btn-ghost btn-sm ide-fallback-dismiss">Понятно</button>
     </div>
 
     <!-- ====================================================================
@@ -92,42 +101,49 @@
           <nav class="nav-list" id="sidebarNav" aria-label="Навигация">
             <button type="button" class="nav-item active" data-view="orchestrator" onclick="switchView('orchestrator')">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 11 15.5 7.2M8.5 13l7 3.8"/></svg>
-              <span>Оркестратор</span>
+              <span>Dashboard</span>
             </button>
             <button type="button" class="nav-item" data-view="models" onclick="switchView('models')">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="6" rx="2"/><rect x="3" y="14" width="18" height="6" rx="2"/><circle cx="7" cy="7" r="1"/><circle cx="7" cy="17" r="1"/></svg>
               <span>Модели и пул</span>
               <span class="nav-badge" id="nav-models-count">0</span>
             </button>
-            <button type="button" class="nav-item" data-view="solutions" onclick="switchView('solutions')">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
-              <span>База решений</span>
-            </button>
-            <button type="button" class="nav-item" data-view="dlp" onclick="switchView('dlp')">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>
-              <span>DLP и IP-Щит</span>
-            </button>
-            <button type="button" class="nav-item" data-view="ide" onclick="switchView('ide')">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
-              <span>Интеграции IDE</span>
-            </button>
             <button type="button" class="nav-item" data-view="logs" onclick="switchView('logs')">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/></svg>
-              <span>Логи</span>
+              <span>Логи и сессии</span>
               <span class="nav-badge" id="nav-logs-count">0</span>
             </button>
-            <button type="button" class="nav-item" data-view="web-sessions" onclick="switchView('web-sessions')">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
-              <span>Web Sessions</span>
+            <button type="button" class="nav-item" data-view="admin" onclick="switchView('admin')">
+              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9"/></svg>
+              <span>Настройки</span>
             </button>
             <button type="button" class="nav-item" data-view="manual" onclick="switchView('manual')">
               <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
               <span>Руководство</span>
             </button>
-            <button type="button" class="nav-item" data-view="admin" onclick="switchView('admin')">
-              <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9"/></svg>
-              <span>Администрирование</span>
-            </button>
+
+            <details class="nav-more-group wip-only" id="nav-more-details">
+              <summary class="nav-more-summary" title="Скрыто в режиме «Простой». Не всё проверено в релизе.">Ещё · в разработке</summary>
+              <button type="button" class="nav-item" data-view="web-sessions" onclick="switchView('web-sessions')">
+                <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+                <span>Web Sessions</span>
+              </button>
+              <button type="button" class="nav-item" data-view="ide" onclick="switchView('ide')" title="в разработке · не протестировано">
+                <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+                <span>Интеграции IDE</span>
+                <span class="wip-badge">WIP</span>
+              </button>
+              <button type="button" class="nav-item" data-view="dlp" onclick="switchView('dlp')" title="в разработке · не протестировано">
+                <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v6c0 4.5 3 8.2 7 9.5 4-1.3 7-5 7-9.5V6l-7-3z"/><path d="m9 12 2 2 4-4"/></svg>
+                <span>DLP и IP-Щит</span>
+                <span class="wip-badge">WIP</span>
+              </button>
+              <button type="button" class="nav-item" data-view="solutions" onclick="switchView('solutions')" title="в разработке · не протестировано">
+                <svg viewBox="0 0 24 24" fill="none" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg>
+                <span>База решений</span>
+                <span class="wip-badge">WIP</span>
+              </button>
+            </details>
           </nav>
         </div>
       </aside>
@@ -138,7 +154,77 @@
              TAB 1: ORCHESTRATOR (WORKFLOW CANVAS + COMPOSER + TELEMETRY)
              ================================================================ -->
         <section id="view-orchestrator" class="tab-view active">
-          <div class="canvas-wrapper">
+          <!-- SIMPLE ("WATCH AND ENJOY") DASHBOARD -->
+          <div id="simple-dashboard" class="simple-dashboard">
+            <form class="simple-composer" onsubmit="runSimplePrompt(event)">
+              <input id="simple-prompt-input" type="text" class="simple-composer-input" placeholder="Задача для каскада или выбранной модели..." autocomplete="off" />
+              <button type="submit" id="btn-simple-run" class="btn btn-primary">Выполнить</button>
+            </form>
+
+            <div class="simple-kpi-strip">
+              <div class="simple-kpi-card">
+                <div class="simple-kpi-label">
+                  <span>Local GPU (Ollama)</span>
+                  <span id="simple-gpu-badge" class="mini-badge slate">—</span>
+                </div>
+                <div class="simple-kpi-value" id="simple-gpu-status">Проверка...</div>
+                <div class="simple-kpi-sub" id="simple-gpu-sub">VRAM / /api/ps</div>
+              </div>
+              <div class="simple-kpi-card">
+                <div class="simple-kpi-label">
+                  <span>Browser Bridge</span>
+                  <span id="simple-bridge-badge" class="mini-badge slate">—</span>
+                </div>
+                <div class="simple-kpi-value" id="simple-bridge-status">Проверка...</div>
+                <div class="simple-kpi-sub" id="simple-bridge-sub">gemini-web · aistudio-web</div>
+              </div>
+              <div class="simple-kpi-card">
+                <div class="simple-kpi-label">
+                  <span>Экономия</span>
+                  <span class="mini-badge emerald">Live</span>
+                </div>
+                <div class="simple-kpi-value" id="simple-savings-value">0 tok</div>
+                <div class="simple-kpi-sub" id="simple-savings-sub">p50: — ms · $0.00</div>
+              </div>
+            </div>
+
+            <div class="simple-pipeline-card" id="simple-pipeline-card">
+              <div class="simple-pipeline-head">
+                <div class="simple-pipeline-title">
+                  <span>Живой поток конвейера</span>
+                  <span id="simple-pipe-id" class="mini-badge slate" style="margin-left:8px;">pipe-idle</span>
+                </div>
+                <span id="simple-pipe-status-text" class="field-hint">Ожидание задачи</span>
+              </div>
+
+              <div class="simple-stepper" id="simple-stepper">
+                <div class="simple-step" data-stage="architect"><span class="dot idle"></span><span class="simple-step-label">1. Архитектор</span></div>
+                <div class="simple-step" data-stage="executor"><span class="dot idle"></span><span class="simple-step-label">2. Исполнитель</span></div>
+                <div class="simple-step" data-stage="gate"><span class="dot idle"></span><span class="simple-step-label">3. Hard Gate</span></div>
+                <div class="simple-step" data-stage="audit"><span class="dot idle"></span><span class="simple-step-label">4. Аудит</span></div>
+              </div>
+
+              <div id="simple-files-list" class="simple-files-list">
+                <div class="field-hint">Файлы появятся здесь во время прогона конвейера. Нажмите на файл, чтобы открыть компактный inline-diff.</div>
+              </div>
+              <pre id="simple-inline-diff" class="simple-inline-diff hidden"></pre>
+            </div>
+
+            <div class="simple-qa-card" id="simple-qa-card">
+              <div class="simple-pipeline-head">
+                <div class="simple-pipeline-title">
+                  <span>Запрос / ответ моделей и файлы</span>
+                  <span id="simple-qa-count" class="mini-badge slate" style="margin-left:8px;">0</span>
+                </div>
+                <span class="field-hint">Последние вызовы (запрос, ответ и изменённые файлы)</span>
+              </div>
+              <div id="simple-qa-feed" class="simple-qa-feed">
+                <div class="field-hint">Пока нет свежих вызовов моделей. Запустите задачу выше или отправьте запрос через IDE.</div>
+              </div>
+            </div>
+          </div>
+
+          <div class="canvas-wrapper advanced-only">
             <div class="canvas-toolbar">
               <div class="canvas-title-group">
                 <span class="canvas-title">Workflow Canvas</span>
@@ -351,7 +437,7 @@
               <div class="chart-wrap">
                 <svg class="mini-chart-svg" id="latency-svg" viewBox="0 0 220 96" preserveAspectRatio="none"></svg>
                 <div class="chart-foot">
-                  <span>posl. запросы</span>
+                  <span>посл. запросы</span>
                   <span>avg: <span id="metric-latency-avg">—</span> ms</span>
                 </div>
               </div>
@@ -422,8 +508,11 @@
                   <span>Показать неактивные</span>
                 </label>
                 <button type="button" onclick="openAddKeyModal()" class="btn btn-primary">+ Подключить ключ</button>
-                <button type="button" id="btn-discovery" onclick="runModelDiscovery()" class="btn btn-ghost">Model Discovery</button>
-                <button type="button" id="btn-healer" onclick="runConfigHealer()" class="btn btn-ghost">Config Healer</button>
+                <span class="wip-feature-group wip-only" title="В разработке · не протестировано">
+                  <button type="button" id="btn-discovery" onclick="runModelDiscovery()" class="btn btn-ghost btn-sm">Model Discovery</button>
+                  <button type="button" id="btn-healer" onclick="runConfigHealer()" class="btn btn-ghost btn-sm">Config Healer</button>
+                  <span class="wip-inline-note">в разработке · не протестировано</span>
+                </span>
               </div>
             </div>
 
@@ -436,11 +525,14 @@
                 <div class="web-auth-btns">
                   <button type="button" id="btn-auth-aistudio" onclick="startWebAuth('aistudio-web')" class="btn btn-primary btn-sm">Войти в AI Studio</button>
                   <button type="button" onclick="startWebAuth('gemini')" class="btn btn-ghost btn-sm">Войти в Gemini</button>
-                  <button type="button" onclick="startWebAuth('chatgpt')" class="btn btn-ghost btn-sm">Войти в ChatGPT</button>
-                  <button type="button" onclick="startWebAuth('claude')" class="btn btn-ghost btn-sm">Войти в Claude</button>
-                  <button type="button" onclick="startWebAuth('deepseek')" class="btn btn-ghost btn-sm">Войти в DeepSeek</button>
-                  <button type="button" onclick="startWebAuth('qwen')" class="btn btn-ghost btn-sm">Войти в Qwen</button>
-                  <button type="button" onclick="startWebAuth('grok')" class="btn btn-ghost btn-sm">Войти в Grok</button>
+                  <span class="wip-feature-group wip-only" title="Не тестировались в боевом прогоне">
+                    <button type="button" onclick="startWebAuth('chatgpt')" class="btn btn-ghost btn-sm">Войти в ChatGPT</button>
+                    <button type="button" onclick="startWebAuth('claude')" class="btn btn-ghost btn-sm">Войти в Claude</button>
+                    <button type="button" onclick="startWebAuth('deepseek')" class="btn btn-ghost btn-sm">Войти в DeepSeek</button>
+                    <button type="button" onclick="startWebAuth('qwen')" class="btn btn-ghost btn-sm">Войти в Qwen</button>
+                    <button type="button" onclick="startWebAuth('grok')" class="btn btn-ghost btn-sm">Войти в Grok</button>
+                    <span class="wip-inline-note">в разработке · не протестировано</span>
+                  </span>
                   <button type="button" onclick="promptAddWebAccount()" class="btn btn-ghost btn-sm">+ Аккаунт</button>
                 </div>
               </div>
@@ -466,12 +558,26 @@
                   <span>Локальная LLM (Ollama)</span>
                 </label>
                 <span id="local-llm-user-status" class="mini-badge slate">Ollama: проверка...</span>
+                <span id="local-llm-placement-badge" class="mini-badge slate hidden" title="Размещение модели в памяти (VRAM / RAM)"></span>
                 <label class="inline-check" style="font-size:12px;" title="Автоматически запускать локальный сервер Ollama в фоне, если порт 11434 недоступен">
                   <input type="checkbox" id="toggle-ollama-autolaunch" onchange="toggleOllamaAutolaunch(this.checked)" />
                   <span>Автозапуск Ollama</span>
                 </label>
-                <button type="button" id="btn-refresh-bridge-usage" onclick="refreshBridgeUsage()" class="btn btn-ghost btn-sm">Обновить лимиты</button>
+                <span class="wip-feature-group wip-only" title="Новые функции из v1.5.2 — релиз не подтверждён">
+                  <label style="display:flex;align-items:center;gap:4px;font-size:12px;" title="Профиль ресурсов для локальной Ollama">
+                    <span>Профиль:</span>
+                    <select id="local-llm-profile-select" onchange="setLocalLlmProfile(this.value)" class="field-input" style="width:auto;height:26px;font-size:12px;padding:1px 6px;">
+                      <option value="auto">Авто (стандарт)</option>
+                      <option value="eco">Бережный / Встройка (eco)</option>
+                      <option value="performance">Максимум / GPU (performance)</option>
+                    </select>
+                  </label>
+                  <button type="button" id="btn-discover-web-models" onclick="refreshWebModelsAndCatalog()" class="btn btn-ghost btn-sm" title="Считать доступные модели из веб-вкладок Gemini/AI Studio и обновить каталог метаданных">Обновить модели</button>
+                  <button type="button" id="btn-refresh-bridge-usage" onclick="refreshBridgeUsage()" class="btn btn-ghost btn-sm">Обновить лимиты</button>
+                  <span class="wip-inline-note">в разработке · не протестировано</span>
+                </span>
               </div>
+              <div id="local-llm-placement-hint" class="field-hint hidden" style="font-size:12px;color:#b45309;"></div>
             </div>
 
             <div id="hardware-advisor-panel" class="web-auth-strip" style="padding:10px 14px;flex-direction:column;align-items:stretch;gap:8px;">
@@ -763,10 +869,14 @@
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h1 class="page-title">Логи и диагностика</h1>
-                <p class="page-desc">Переключайтесь между сводкой запросов и живым терминалом сервера ZCA / MCP / Ollama</p>
+                <h1 class="page-title">Логи и сессии</h1>
+                <p class="page-desc">Переключайтесь между живым терминалом сервера ZCA / MCP / Ollama и инспектором Web Sessions</p>
               </div>
               <div class="page-actions" style="gap:10px;flex-wrap:wrap;">
+                <div class="section-subtabs">
+                  <button type="button" class="subtab-btn active" onclick="switchView('logs')">Логи</button>
+                  <button type="button" class="subtab-btn" onclick="switchView('web-sessions')">Web Sessions</button>
+                </div>
                 <div class="logs-mode-switch" id="logs-mode-switch">
                   <button type="button" class="btn btn-sm btn-ghost" data-logs-mode="table" onclick="switchLogsMode('table')">Таблица (ActivityTracker)</button>
                   <button type="button" class="btn btn-sm btn-primary" data-logs-mode="terminal" onclick="switchLogsMode('terminal')">Терминал (Логи сервера и LLM)</button>
@@ -845,10 +955,14 @@
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h1 class="page-title">Web Sessions (Inspector: Google &amp; Local Contours)</h1>
+                <h1 class="page-title">Логи и сессии · Web Sessions</h1>
                 <p class="page-desc">Кольцевой буфер последних 50 вызовов по контурам (<code>google:gemini-web</code>, <code>google:aistudio</code>, <code>google:api</code>, <code>google:antigravity</code>, <code>local:ollama</code>) с ролями моделей и кулдаунами</p>
               </div>
               <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+                <div class="section-subtabs" style="margin-bottom:0;">
+                  <button type="button" class="subtab-btn" onclick="switchView('logs')">Логи</button>
+                  <button type="button" class="subtab-btn active" onclick="switchView('web-sessions')">Web Sessions</button>
+                </div>
                 <label style="display:flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;" title="По умолчанию отключено. При включении сохраняет полные тексты промптов и ответов моделей в инспекторе и JSONL.">
                   <input type="checkbox" id="ws-full-log-toggle" onchange="toggleWebSessionsFullLog(this.checked)">
                   <span>Записывать полные промпты и ответы сессий</span>
@@ -915,10 +1029,32 @@
           <div class="page-scroll">
             <div class="page-header">
               <div>
-                <h1 class="page-title">Справочное руководство zero-copy-agent</h1>
-                <p class="page-desc">Настройка оркестрации, подбор локальных моделей и безопасный откат IDE</p>
+                <h1 class="page-title">Руководство по настройке и работе с zero-copy-agent</h1>
+                <p class="page-desc">Быстрый старт за 5 шагов, маршрутизация моделей, подключение Antigravity и решение частых проблем</p>
               </div>
               <button type="button" onclick="openOrchestrationModal()" class="btn btn-primary">Настроить оркестрацию</button>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:8px;">Быстрый старт (5 шагов)</h2>
+              <img src="/static/images/quick_setup.jpg" alt="Быстрый старт zero-copy-agent v1.6.1" class="manual-img" />
+              <div class="manual-flow">
+                <span class="manual-flow-step">1. Запуск zero-copy-agent.exe</span>
+                <span class="manual-flow-arrow">→</span>
+                <span class="manual-flow-step">2. AI Studio / Gemini Web</span>
+                <span class="manual-flow-arrow">→</span>
+                <span class="manual-flow-step">3. Local GPU (Ollama)</span>
+                <span class="manual-flow-arrow">→</span>
+                <span class="manual-flow-step">4. Antigravity MCP</span>
+                <span class="manual-flow-arrow">→</span>
+                <span class="manual-flow-step">5. Dashboard + diff</span>
+              </div>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:8px;">Как устроена маршрутизация задач</h2>
+              <p class="page-desc" style="margin-bottom:10px;">Шлюз выбирает между локальной видеокартой (для быстрой рутины) и браузерной сессией Google (для сложного кода), проверяет синтаксис через Hard Gate и показывает запрос/ответ прямо на Dashboard.</p>
+              <img src="/static/images/routing_architecture.jpg" alt="Схема маршрутизации задач zero-copy-agent v1.6.1" class="manual-img" />
             </div>
 
             <div class="surface-card card-pad">
@@ -928,9 +1064,59 @@
 
             <div class="grid-2">
               <div class="surface-card card-pad">
-                <h2 class="node-title" style="margin-bottom:6px;">1. Замкнутый конвейер (DAG)</h2>
-                <p class="page-desc">Архитектор строит план, Исполнитель пишет код, Local Hard Gate проверяет синтаксис и тесты, Аудитор сверяет результат с задачей. При провале запускается автоматический реворк.</p>
+                <h2 class="node-title" style="margin-bottom:6px;">Шаг 1. Запуск программы</h2>
+                <p class="page-desc">Скачай <code>zero-copy-agent.exe</code> с GitHub и запусти двойным кликом. Для фонового режима без окна используй флаг <code>--headless</code>:</p>
+                <pre class="simple-qa-box" style="margin-top:8px;">Start-Process -FilePath ".\zero-copy-agent.exe" -ArgumentList "--headless"</pre>
+                <p class="field-hint" style="margin-top:6px;">Интерфейс открывай через <code>127.0.0.1:8000</code> (не <code>0.0.0.0</code>).</p>
               </div>
+              <div class="surface-card card-pad">
+                <h2 class="node-title" style="margin-bottom:6px;">Шаг 2–3. Веб-сессия и Ollama</h2>
+                <p class="page-desc">В разделе <strong>Модели и пул</strong> нажми <strong>Войти в AI Studio</strong> или <strong>Войти в Gemini</strong> и авторизуйся в открывшемся окне. Для локальных задач нажми <strong>Установить Ollama</strong> (или <strong>Сканировать Ollama</strong>, если уже стоит). Автоподбор сам предложит пресет под 4–6, 8 или 12+ ГБ VRAM.</p>
+              </div>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:6px;">Шаг 4. Подключение к IDE (Antigravity)</h2>
+              <p class="page-desc" style="margin-bottom:8px;">Стабильно проверена работа с <strong>Antigravity</strong>. Другие MCP-клиенты (Cursor, Windsurf и <code>/sse</code>) требуют отдельного тестирования.</p>
+              <pre class="simple-qa-box">{
+  "mcpServers": {
+    "zero-copy-agent": {
+      "url": "http://127.0.0.1:8000/mcp",
+      "transport": "http",
+      "headers": {
+        "Authorization": "Bearer sk-zero-copy"
+      }
+    }
+  }
+}</pre>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:8px;">Что проверено, а что в разработке</h2>
+              <table class="manual-table">
+                <thead>
+                  <tr><th>Раздел / функция</th><th>Режим</th><th>Статус</th></tr>
+                </thead>
+                <tbody>
+                  <tr><td>Dashboard (запуск, 3 карточки, этапы, лента запрос/ответ, inline-diff)</td><td>Простой и Продвинутый</td><td><span class="mini-badge emerald">Рабочий</span></td></tr>
+                  <tr><td>Модели и пул: AI Studio Web, Gemini Web, Local GPU Ollama</td><td>Простой и Продвинутый</td><td><span class="mini-badge emerald">Рабочий</span></td></tr>
+                  <tr><td>Логи и сессии, Настройки, Руководство</td><td>Простой и Продвинутый</td><td><span class="mini-badge emerald">Рабочий</span></td></tr>
+                  <tr><td>ChatGPT / Claude / DeepSeek / Qwen / Grok Web</td><td>Только Продвинутый</td><td><span class="mini-badge amber">в разработке · не протестировано</span></td></tr>
+                  <tr><td>Model Discovery, Config Healer, Профиль eco/performance, Обновить модели/лимиты</td><td>Только Продвинутый</td><td><span class="mini-badge amber">в разработке · не протестировано</span></td></tr>
+                  <tr><td>Интеграции IDE, DLP и IP-Щит, База решений</td><td>Только Продвинутый (WIP)</td><td><span class="mini-badge amber">в разработке · не протестировано</span></td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="surface-card card-pad">
+              <h2 class="node-title" style="margin-bottom:8px;">Частые проблемы и быстрое решение</h2>
+              <ol class="manual-list">
+                <li><strong>AI Studio отвечает <code>permission denied</code></strong> — это ограничение аккаунта Google, региона или проекта, а не прав Windows. Проверь вкладку AI Studio в подконтрольном браузере; пока канал на кулдауне, сработает переход на Gemini Web.</li>
+                <li><strong>Ollama не запускается или тормозит</strong> — проверь, что Ollama установлена, и смотри <code>VRAM %</code> в карточке <code>Local GPU</code> на Dashboard.</li>
+                <li><strong>Не открывается интерфейс</strong> — заходи на <code>http://127.0.0.1:8000/</code> (не <code>0.0.0.0</code>) и проверь порт через <code>netstat -an | findstr :8000</code>.</li>
+                <li><strong>IDE не видит MCP</strong> — проверь адрес <code>/mcp</code>, ключ <code>Bearer sk-zero-copy</code> и перезапусти окно IDE.</li>
+                <li><strong>Сброс кулдауна и очистка логов</strong> — кнопка <strong>Сбросить кулдаун</strong> в <em>Продвинутый → Ещё · в разработке → Web Sessions</em> и кнопка <strong>Очистить</strong> в <em>Логи и сессии</em>.</li>
+              </ol>
             </div>
           </div>
         </section>
@@ -945,7 +1131,11 @@
                 <h1 class="page-title">Администрирование</h1>
                 <p class="page-desc">Состояние локального шлюза, пути данных, фоновые службы и удаление ПО</p>
               </div>
-              <div class="page-actions">
+              <div class="page-actions" style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                <label class="inline-check" style="font-size:12px;" title="Проверять новые релизы на GitHub при запуске программы">
+                  <input type="checkbox" id="setting-auto-update-enabled" onchange="toggleAutoUpdateEnabled(this.checked)" checked />
+                  <span>Автопроверка обновлений (GitHub)</span>
+                </label>
                 <button type="button" id="btn-check-updates" onclick="checkUpdates()" class="btn btn-ghost">Проверить обновления</button>
               </div>
             </div>
@@ -989,6 +1179,18 @@
                 <label class="inline-check" style="font-size:13px;">
                   <input type="checkbox" id="setting-local-llm-enabled" onchange="toggleLocalLlmEnabled(this.checked)" checked />
                   <span>Использовать локальную LLM (Ollama)</span>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;">
+                  <span>Профиль локальной LLM:</span>
+                  <select id="setting-local-llm-profile" onchange="setLocalLlmProfile(this.value)" class="field-input" style="width:auto;height:30px;font-size:12px;padding:2px 8px;">
+                    <option value="auto">Авто (стандарт)</option>
+                    <option value="eco">Бережный / Встройка (eco)</option>
+                    <option value="performance">Максимум / GPU (performance)</option>
+                  </select>
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:12.5px;" title="Размер контекста (num_ctx) в режиме eco">
+                  <span>Контекст eco:</span>
+                  <input type="number" id="setting-local-llm-eco-ctx" min="512" max="32768" step="512" value="4096" onchange="saveLocalLlmEcoCtx(this.value)" class="field-input" style="width:82px;height:30px;font-family:var(--font-mono);" />
                 </label>
                 <label class="inline-check" style="font-size:13px;">
                   <input type="checkbox" id="setting-antigravity-enabled" onchange="toggleAntigravityEnabled(this.checked)" checked />
@@ -1217,6 +1419,12 @@
         </div>
       </aside>
     </div>
+    <footer id="activity-bottom-bar" class="activity-bottom-bar" aria-live="polite">
+      <span id="activity-bottom-dot" class="dot idle"></span>
+      <span style="font-weight:600;">ActivityTracker</span>
+      <span id="activity-bottom-msg" class="activity-bottom-msg">Ожидание событий шлюза...</span>
+      <span id="activity-bottom-time" class="field-hint" style="font-family:var(--font-mono);flex-shrink:0;">—</span>
+    </footer>
   </div>
 
   <!-- ======================================================================
@@ -1395,8 +1603,8 @@
       </div>
       <div class="modal-body">
         <div style="display:flex;justify-content:space-between;font-size:12px;">
-          <span>Текущая: <strong id="update-modal-curr-ver">v1.4.0</strong></span>
-          <span style="color:var(--accent-emerald-dark);">Новая: <strong id="update-modal-new-ver">v1.4.0</strong></span>
+          <span>Текущая: <strong id="update-modal-curr-ver">v1.6.1</strong></span>
+          <span style="color:var(--accent-emerald-dark);">Новая: <strong id="update-modal-new-ver">v1.6.1</strong></span>
         </div>
         <p id="update-modal-descr" style="font-size:12px;color:var(--text-secondary);"></p>
         <div id="update-modal-notes-box" class="code-block" style="max-height:140px;white-space:pre-wrap;"></div>
@@ -1442,6 +1650,6 @@
   </div>
 
   <div class="toast-container" id="toast-container"></div>
-  <script src="/static/app.js?v=1.4.0-ui1"></script>
+  <script src="/static/app.js?v=1.6.1"></script>
 </body>
 </html>

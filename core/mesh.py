@@ -593,7 +593,23 @@ class QuotaMesh:
                     if not self._is_valid_channel_model_pair(rec_ch, rec_model):
                         continue
                     loaded_health[norm_hk] = rec
-                self._channel_health = loaded_health
+                deduped_health: Dict[str, Any] = {}
+                for raw_k, raw_v in loaded_health.items():
+                    if not isinstance(raw_v, dict):
+                        continue
+                    ch_val = str(raw_v.get("channel") or raw_k.split(":", 1)[0] or "unknown").strip().lower()
+                    mod_val = self.normalize_health_model(ch_val, raw_v.get("model"))
+                    canon_k = self._health_key(ch_val, mod_val)
+                    if canon_k.startswith("local:ollama:ollama/"):
+                        canon_k = "local:ollama:" + canon_k[len("local:ollama:ollama/"):]
+                    norm_rec = dict(raw_v)
+                    norm_rec["key"] = canon_k
+                    norm_rec["channel"] = ch_val
+                    norm_rec["model"] = mod_val
+                    existing = deduped_health.get(canon_k)
+                    if existing is None or float(norm_rec.get("updated_at") or 0.0) >= float(existing.get("updated_at") or 0.0):
+                        deduped_health[canon_k] = norm_rec
+                self._channel_health = deduped_health
             zq = raw.get("zero_quota", {})
             if isinstance(zq, dict):
                 return {str(k): [str(m).strip().lower() for m in v if m] for k, v in zq.items() if isinstance(v, list)}
@@ -1769,10 +1785,24 @@ class QuotaMesh:
         return active
 
     @staticmethod
+    def normalize_health_model(channel: str, model: Optional[str]) -> Optional[str]:
+        """Strips duplicated provider prefixes (e.g. `local:ollama` + `ollama/qwen...` -> `qwen...`)."""
+        if not model:
+            return None
+        ch = str(channel or "").strip().lower()
+        m = str(model).strip().lower()
+        if not m:
+            return None
+        if ch in ("local:ollama", "ollama") and m.startswith("ollama/"):
+            return m[len("ollama/"):]
+        return m
+
+    @staticmethod
     def _health_key(channel: str, model: Optional[str] = None) -> str:
         ch = str(channel or "unknown").strip().lower()
-        if model:
-            return f"{ch}:{str(model).strip().lower()}"
+        norm_m = QuotaMesh.normalize_health_model(ch, model)
+        if norm_m:
+            return f"{ch}:{norm_m}"
         return ch
 
     @staticmethod
@@ -1789,13 +1819,14 @@ class QuotaMesh:
         return round(ordered[lo] * (1.0 - frac) + ordered[hi] * frac, 1)
 
     def _get_or_init_health_locked(self, channel: str, model: Optional[str] = None) -> Dict[str, Any]:
-        key = self._health_key(channel, model)
+        norm_m = self.normalize_health_model(channel, model)
+        key = self._health_key(channel, norm_m)
         rec = self._channel_health.get(key)
         if rec is None:
             rec = {
                 "key": key,
                 "channel": str(channel or "unknown").strip().lower(),
-                "model": str(model).strip().lower() if model else None,
+                "model": norm_m,
                 "latencies_ms": [],
                 "outcomes": [],
                 "parse_results": [],
@@ -1923,6 +1954,8 @@ class QuotaMesh:
         """Evaluates CLOSED/OPEN/HALF_OPEN transition and enforces single-probe HALF_OPEN execution."""
         now = float(now_ts if now_ts is not None else time.time())
         norm_key = str(key or "").strip().lower()
+        if norm_key.startswith("local:ollama:ollama/"):
+            norm_key = "local:ollama:" + norm_key[len("local:ollama:ollama/"):]
         with self._lock:
             rec = self._channel_health.get(norm_key)
             if not rec:

@@ -1007,7 +1007,7 @@ async def api_check_updates():
 async def api_install_update(payload: dict = Body(default={})):
     """Downloads update and replaces the running executable automatically."""
     from core.updater import start_in_app_update
-    res = start_in_app_update(payload.get("download_url"))
+    res = start_in_app_update(payload.get("download_url"), expected_sha256=payload.get("sha256_digest"))
     return res
 
 @app.get("/v1/system/update/progress")
@@ -1603,6 +1603,17 @@ async def api_ping_account(account_id: str):
                     logger.info(f"[Ping] {account_id} -> {status_detail}")
                     if cdp_ok:
                         mesh.record_web_success(acc.provider, account_id)
+                        try:
+                            await asyncio.wait_for(
+                                engine.discover_web_models(
+                                    cdp_url=cdp_url,
+                                    providers=[acc.provider],
+                                    account_id=account_id,
+                                ),
+                                timeout=8.0,
+                            )
+                        except Exception:
+                            pass
                     else:
                         mesh.record_web_failure(acc.provider, account_id)
                 else:

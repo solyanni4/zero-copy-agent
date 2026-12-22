@@ -62,9 +62,16 @@ class LocalLLMToggleRequest(BaseModel):
     enabled: bool
 
 
+class LocalLLMProfileRequest(BaseModel):
+    profile: str
+    eco_num_ctx: Optional[int] = None
+
+
 class ServerSettingsUpdateRequest(BaseModel):
     server_port: Optional[int] = None
     local_llm_enabled: Optional[bool] = None
+    local_llm_profile: Optional[str] = None
+    local_llm_eco_num_ctx: Optional[int] = None
     auto_launch_ollama: Optional[bool] = None
     auto_launch_browser: Optional[bool] = None
     logging_enabled: Optional[bool] = None
@@ -147,15 +154,33 @@ async def get_ui_system_status(request: Request):
         "reviewer_model": getattr(orchestrator, "reviewer_model", getattr(config.cascade, "auditor_model", "gemini-4-neon")) if orchestrator else getattr(config.cascade, "auditor_model", "gemini-4-neon")
     }
 
-    from core.config import get_data_dir, normalize_logging_level, normalize_orchestration_mode
+    from core.config import (
+        DEFAULT_ECO_NUM_CTX,
+        get_data_dir,
+        is_ide_enabled,
+        normalize_ide_auto_connect_policy,
+        normalize_local_llm_eco_num_ctx,
+        normalize_local_llm_profile,
+        normalize_logging_level,
+        normalize_orchestration_mode,
+    )
     from core.browser_launcher import browser_launcher
     from core.ollama_launcher import ollama_launcher
     from core.mcp_server import get_active_jobs_count
-    from core.log_collector import get_logging_settings
+    from core.log_collector import fetch_ollama_runtime_status, get_logging_settings
 
     local_llm_enabled = bool(
         getattr(getattr(config, "execution", None), "local_llm_enabled", True)
         and getattr(getattr(config, "policies", None), "local_llm_enabled", True)
+    )
+    local_llm_profile = normalize_local_llm_profile(
+        getattr(getattr(config, "execution", None), "local_llm_profile", None)
+        or getattr(getattr(config, "policies", None), "local_llm_profile", "auto")
+    )
+    local_llm_eco_num_ctx = normalize_local_llm_eco_num_ctx(
+        getattr(getattr(config, "execution", None), "local_llm_eco_num_ctx", None)
+        if getattr(getattr(config, "execution", None), "local_llm_eco_num_ctx", None) is not None
+        else getattr(getattr(config, "policies", None), "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX)
     )
     if not local_llm_enabled:
         ollama_ok = False
@@ -181,6 +206,25 @@ async def get_ui_system_status(request: Request):
     else:
         local_llm_status = "offline"
 
+    ollama_runtime: Dict[str, Any] = {}
+    if local_llm_enabled and ollama_ok:
+        try:
+            ollama_base = getattr(getattr(orchestrator, "ollama", None), "base_url", None) or "http://127.0.0.1:11434"
+            ollama_runtime = await asyncio.wait_for(
+                fetch_ollama_runtime_status(base_url=ollama_base),
+                timeout=2.0,
+            )
+        except Exception:
+            ollama_runtime = {}
+    last_placement = getattr(getattr(orchestrator, "ollama", None), "last_placement_info", None)
+    runtime_loaded = ollama_runtime.get("loaded_models") or []
+    eff_placement = ollama_runtime.get("placement") or last_placement
+    eff_hint = ollama_runtime.get("placement_hint") or (eff_placement.get("hint") if isinstance(eff_placement, dict) else None)
+    mem_arch = ollama_runtime.get("memory_architecture")
+    if mem_arch is None:
+        from core.drivers.ollama import detect_memory_architecture
+        mem_arch = detect_memory_architecture()
+
     desktop_app = getattr(request.app.state, "desktop_app", None)
     active_port = int(getattr(desktop_app, "port", config.server.port) or config.server.port or 8000)
     configured_port = int(getattr(config.server, "port", active_port) or active_port)
@@ -193,7 +237,6 @@ async def get_ui_system_status(request: Request):
     orch_cfg = getattr(config, "orchestration", None)
     orch_mode = normalize_orchestration_mode(getattr(orch_cfg, "mode", "auto"))
 
-    from core.config import is_ide_enabled, normalize_ide_auto_connect_policy
     ide_cfg = getattr(config, "ide_integrations", None)
     antigravity_enabled = is_ide_enabled("antigravity", config)
     ide_policy = normalize_ide_auto_connect_policy(getattr(ide_cfg, "auto_connect_policy", "allowed_only"))
@@ -218,6 +261,8 @@ async def get_ui_system_status(request: Request):
         "auto_launch_ollama": auto_launch_ollama,
         "local_llm_enabled": local_llm_enabled,
         "local_llm_status": local_llm_status,
+        "local_llm_profile": local_llm_profile,
+        "local_llm_eco_num_ctx": local_llm_eco_num_ctx,
         "ollama_launcher": ollama_launcher_info,
         "antigravity_enabled": antigravity_enabled,
         "antigravity_status": "enabled" if antigravity_enabled else "disabled_by_user",
@@ -248,8 +293,15 @@ async def get_ui_system_status(request: Request):
         "ollama": {
             "online": ollama_ok,
             "models": ollama_models,
+            "loaded_models": runtime_loaded,
             "disabled_by_user": not local_llm_enabled,
             "status": local_llm_status,
+            "profile": local_llm_profile,
+            "eco_num_ctx": local_llm_eco_num_ctx,
+            "placement": eff_placement,
+            "last_placement": last_placement,
+            "placement_hint": eff_hint,
+            "memory_architecture": mem_arch,
         },
         "savings": savings,
         "policies": policies,
@@ -535,6 +587,210 @@ async def toggle_local_llm(request: Request, body: LocalLLMToggleRequest):
     }
 
 
+@ui_router.post("/local-llm/profile")
+async def update_local_llm_profile(request: Request, body: LocalLLMProfileRequest):
+    """Updates local LLM resource profile (auto / eco / performance) and persists to Data Dir."""
+    from core.config import (
+        DEFAULT_ECO_NUM_CTX,
+        VALID_LOCAL_LLM_PROFILES,
+        normalize_local_llm_eco_num_ctx,
+        normalize_local_llm_profile,
+    )
+
+    raw_prof = str(body.profile or "").strip().lower()
+    if raw_prof not in VALID_LOCAL_LLM_PROFILES:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": f"Недопустимый профиль '{body.profile}'. Выберите auto, eco или performance.",
+        }
+
+    if getattr(config, "policies", None) is None:
+        config.policies = PoliciesConfig()
+    norm_prof = normalize_local_llm_profile(raw_prof)
+    config.execution.local_llm_profile = norm_prof
+    config.policies.local_llm_profile = norm_prof
+
+    if body.eco_num_ctx is not None:
+        eco_ctx = normalize_local_llm_eco_num_ctx(body.eco_num_ctx)
+        config.execution.local_llm_eco_num_ctx = eco_ctx
+        config.policies.local_llm_eco_num_ctx = eco_ctx
+    else:
+        eco_ctx = normalize_local_llm_eco_num_ctx(
+            getattr(config.execution, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX)
+        )
+
+    persisted = await asyncio.to_thread(save_config, config)
+    return {
+        "ok": True,
+        "status": "ok",
+        "local_llm_profile": norm_prof,
+        "local_llm_eco_num_ctx": eco_ctx,
+        "persisted": persisted,
+    }
+
+
+@ui_router.get("/pipeline/live")
+async def get_live_pipeline_summary(workspace_dir: Optional[str] = None, max_diff_chars: int = 4000):
+    """Read-only HTTP bridge returning compact pipeline status, recent model Q&A & optional diff for Dashboard."""
+    from core.mcp_server import build_zca_status_summary
+    from core.browser_session import web_session_inspector
+
+    summary = build_zca_status_summary()
+    diff_info: Optional[Dict[str, Any]] = None
+    if workspace_dir and str(workspace_dir).strip():
+        from core.agent_bus import build_compact_workspace_diff
+        diff_info = await asyncio.to_thread(
+            build_compact_workspace_diff,
+            str(workspace_dir).strip(),
+            max_chars=max(500, min(12000, int(max_diff_chars or 4000))),
+        )
+    recent_exchanges: List[Dict[str, Any]] = []
+    try:
+        for item in web_session_inspector.list_previews(limit=8):
+            rid = item.get("request_id") or ""
+            detail = web_session_inspector.get_detail(rid) if rid else None
+            p_txt = (detail.get("prompt_text") if detail else None) or item.get("prompt_preview") or ""
+            r_txt = (detail.get("response_text") if detail else None) or item.get("response_preview") or ""
+            recent_exchanges.append({
+                "request_id": rid,
+                "timestamp": item.get("timestamp"),
+                "channel": item.get("channel") or item.get("contour") or "",
+                "model": item.get("model") or "",
+                "stage": item.get("stage") or "",
+                "status": item.get("status") or "",
+                "duration_ms": item.get("duration_ms") or 0,
+                "prompt_chars": item.get("prompt_chars") or len(p_txt),
+                "response_chars": item.get("response_chars") or len(r_txt),
+                "prompt_snippet": str(p_txt)[:4000],
+                "response_snippet": str(r_txt)[:4000],
+                "extracted_files": list(item.get("extracted_files") or []),
+                "error": item.get("error"),
+            })
+    except Exception:
+        recent_exchanges = []
+    return {
+        "ok": True,
+        **summary,
+        "recent_exchanges": recent_exchanges,
+        "diff": diff_info,
+    }
+
+
+@ui_router.get("/models/catalog")
+async def get_models_catalog_info():
+    """Returns current merged metadata catalog and CDP-discovered web models snapshot."""
+    from core.model_catalog import get_discovered_web_models_snapshot, load_effective_catalog
+
+    snap = get_discovered_web_models_snapshot()
+    cat = load_effective_catalog()
+    return {
+        "ok": True,
+        "catalog_source": cat.get("source", "bundled"),
+        "catalog_updated_at": cat.get("updated_at"),
+        "catalog_models": cat.get("models") or {},
+        "blocked_paid_models": cat.get("blocked_paid_models") or [],
+        "deprecated_models": cat.get("deprecated_models") or {},
+        "discovered_web": snap,
+    }
+
+
+@ui_router.post("/models/catalog/refresh")
+async def refresh_models_catalog_endpoint(request: Request):
+    """Fetches remote hot-patch models_catalog.json into Data Dir cache without rebuilding .exe."""
+    from core.model_catalog import refresh_remote_models_catalog
+
+    url_override: Optional[str] = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict) and body.get("url"):
+            url_override = str(body["url"]).strip()
+    except Exception:
+        pass
+    res = await refresh_remote_models_catalog(url=url_override)
+    return res
+
+
+@ui_router.post("/models/discover-web")
+async def discover_web_models_endpoint(request: Request):
+    """
+    Triggers on-demand CDP web-session model discovery (gemini-web / aistudio-web),
+    optionally refreshes remote models_catalog.json metadata, persists to Data Dir,
+    and refreshes ModelRegistry snapshot without overwriting QuotaMesh cooldowns.
+    """
+    from core.browser_session import engine as browser_engine
+    from core.model_catalog import get_discovered_web_models_snapshot, refresh_remote_models_catalog
+
+    refresh_catalog = True
+    account_id: Optional[str] = None
+    providers: Optional[List[str]] = None
+    try:
+        body = await request.json()
+        if isinstance(body, dict):
+            if "refresh_catalog" in body:
+                refresh_catalog = bool(body["refresh_catalog"])
+            if body.get("account_id"):
+                account_id = str(body["account_id"]).strip()
+            if isinstance(body.get("providers"), list) and body["providers"]:
+                providers = [str(p).strip() for p in body["providers"] if str(p).strip()]
+    except Exception:
+        pass
+
+    catalog_res: Optional[Dict[str, Any]] = None
+    if refresh_catalog:
+        catalog_res = await refresh_remote_models_catalog()
+
+    disc_res = await browser_engine.discover_web_models(
+        providers=providers,
+        account_id=account_id,
+    )
+    try:
+        await model_registry.get_models(
+            include_inactive=False,
+            browser_engine=browser_engine,
+            force_refresh=True,
+        )
+    except Exception as reg_exc:
+        logger.debug(f"[UI API] ModelRegistry refresh note after web discovery: {reg_exc}")
+
+    snap = get_discovered_web_models_snapshot()
+    return {
+        "ok": bool(disc_res.get("ok") or (catalog_res and catalog_res.get("ok")) or snap.get("models")),
+        "discovered": disc_res.get("discovered") or [],
+        "channels": disc_res.get("channels") or {},
+        "errors": disc_res.get("errors") or [],
+        "catalog": catalog_res,
+        "snapshot": snap,
+    }
+
+
+@ui_router.get("/local-llm/placement")
+async def get_local_llm_placement(request: Request):
+    """Returns live Ollama /api/ps VRAM vs CPU/RAM placement diagnostics without blocking event loop."""
+    from core.log_collector import fetch_ollama_runtime_status
+
+    orchestrator = getattr(request.app.state, "orchestrator", None)
+    ollama_drv = getattr(orchestrator, "ollama", None)
+    ollama_base = getattr(ollama_drv, "base_url", None) or "http://127.0.0.1:11434"
+    try:
+        runtime = await asyncio.wait_for(fetch_ollama_runtime_status(base_url=ollama_base), timeout=2.5)
+    except Exception as exc:
+        return {
+            "ok": False,
+            "status": "error",
+            "error": str(exc),
+            "online": False,
+            "loaded_models": [],
+            "placement": getattr(ollama_drv, "last_placement_info", None),
+        }
+    return {
+        "ok": True,
+        "status": "ok",
+        **runtime,
+        "last_placement": getattr(ollama_drv, "last_placement_info", None),
+    }
+
+
 _ollama_install_task: Optional[asyncio.Task] = None
 
 
@@ -673,9 +929,12 @@ async def update_ide_integration_settings(body: IdeSettingsUpdateRequest):
 async def get_ui_settings(request: Request):
     """Returns persisted server port, local LLM toggle, and logging settings from Data Dir."""
     from core.config import (
+        DEFAULT_ECO_NUM_CTX,
         get_data_dir,
         is_ide_enabled,
         normalize_ide_auto_connect_policy,
+        normalize_local_llm_eco_num_ctx,
+        normalize_local_llm_profile,
         normalize_logging_level,
         normalize_orchestration_mode,
         validate_server_port,
@@ -690,6 +949,12 @@ async def get_ui_settings(request: Request):
         getattr(config.execution, "local_llm_enabled", True)
         and getattr(config.policies, "local_llm_enabled", True)
     )
+    local_profile = normalize_local_llm_profile(
+        getattr(config.execution, "local_llm_profile", getattr(config.policies, "local_llm_profile", "auto"))
+    )
+    eco_num_ctx = normalize_local_llm_eco_num_ctx(
+        getattr(config.execution, "local_llm_eco_num_ctx", getattr(config.policies, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX))
+    )
     orch_cfg = getattr(config, "orchestration", None)
     ide_cfg = getattr(config, "ide_integrations", None)
     ag_enabled = is_ide_enabled("antigravity", config)
@@ -703,6 +968,8 @@ async def get_ui_settings(request: Request):
         "restart_required": configured_port != active_port,
         "port_warnings": port_info.get("warnings", []),
         "local_llm_enabled": local_enabled,
+        "local_llm_profile": local_profile,
+        "local_llm_eco_num_ctx": eco_num_ctx,
         "antigravity_enabled": ag_enabled,
         "antigravity_status": "enabled" if ag_enabled else "disabled_by_user",
         "ide_auto_connect_policy": ide_policy,
@@ -951,7 +1218,31 @@ async def update_ui_settings(request: Request, body: ServerSettingsUpdateRequest
     if body.log_full_sessions is not None:
         config.execution.log_full_sessions = bool(body.log_full_sessions)
 
-    from core.config import IdeIntegrationsConfig, _sync_ide_integrations, is_ide_enabled, normalize_ide_auto_connect_policy
+    from core.config import (
+        DEFAULT_ECO_NUM_CTX,
+        IdeIntegrationsConfig,
+        VALID_LOCAL_LLM_PROFILES,
+        _sync_ide_integrations,
+        is_ide_enabled,
+        normalize_ide_auto_connect_policy,
+        normalize_local_llm_eco_num_ctx,
+        normalize_local_llm_profile,
+    )
+    if body.local_llm_profile is not None:
+        raw_lp = str(body.local_llm_profile or "").strip().lower()
+        if raw_lp not in VALID_LOCAL_LLM_PROFILES:
+            return {
+                "ok": False,
+                "status": "error",
+                "error": f"Недопустимый профиль локальной LLM '{body.local_llm_profile}'",
+            }
+        config.execution.local_llm_profile = raw_lp
+        config.policies.local_llm_profile = raw_lp
+    if body.local_llm_eco_num_ctx is not None:
+        eco_ctx = normalize_local_llm_eco_num_ctx(body.local_llm_eco_num_ctx)
+        config.execution.local_llm_eco_num_ctx = eco_ctx
+        config.policies.local_llm_eco_num_ctx = eco_ctx
+
     if getattr(config, "ide_integrations", None) is None:
         config.ide_integrations = IdeIntegrationsConfig()
     if body.antigravity_enabled is not None:
@@ -978,6 +1269,10 @@ async def update_ui_settings(request: Request, body: ServerSettingsUpdateRequest
         "port_busy": port_busy,
         "privileged": privileged,
         "local_llm_enabled": bool(config.execution.local_llm_enabled),
+        "local_llm_profile": normalize_local_llm_profile(getattr(config.execution, "local_llm_profile", "auto")),
+        "local_llm_eco_num_ctx": normalize_local_llm_eco_num_ctx(
+            getattr(config.execution, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX)
+        ),
         "antigravity_enabled": ag_enabled,
         "antigravity_status": "enabled" if ag_enabled else "disabled_by_user",
         "ide_auto_connect_policy": config.ide_integrations.auto_connect_policy,

@@ -235,6 +235,7 @@ class BrowserConfig(BaseModel):
 class ModelsGroupConfig(BaseModel):
     default: str = "gemini-3-flash-preview"
     available: List[ModelConfig] = Field(default_factory=list)
+    catalog_url: str = "https://raw.githubusercontent.com/solyanni4/zero-copy-agent/main/models_catalog.json"
 
 class ObsidianConfig(BaseModel):
     enabled: bool = False
@@ -283,6 +284,34 @@ class CascadeConfig(BaseModel):
         default_factory=lambda: ["gemini", "ollama"]
     )
 
+class LocalLLMProfile(str, Enum):
+    AUTO = "auto"
+    ECO = "eco"
+    PERFORMANCE = "performance"
+
+
+VALID_LOCAL_LLM_PROFILES = ("auto", "eco", "performance")
+DEFAULT_ECO_NUM_CTX = 4096
+
+
+def normalize_local_llm_profile(value: Optional[Any]) -> str:
+    """Normalizes local LLM resource profile strictly to 'auto', 'eco', or 'performance'."""
+    raw = getattr(value, "value", value)
+    norm = str(raw or "auto").strip().lower()
+    return norm if norm in VALID_LOCAL_LLM_PROFILES else "auto"
+
+
+def normalize_local_llm_eco_num_ctx(value: Optional[Any]) -> int:
+    """Normalizes eco profile context window size into a safe 512..32768 range (default 4096)."""
+    if value is None or isinstance(value, bool):
+        return DEFAULT_ECO_NUM_CTX
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_ECO_NUM_CTX
+    return max(512, min(32768, parsed))
+
+
 class PoliciesConfig(BaseModel):
     dlp_enabled: bool = True
     air_gapped: bool = False
@@ -291,6 +320,8 @@ class PoliciesConfig(BaseModel):
     breakpoint_enabled: bool = False
     offloading_enabled: bool = False
     local_llm_enabled: bool = True
+    local_llm_profile: str = "auto"
+    local_llm_eco_num_ctx: int = DEFAULT_ECO_NUM_CTX
     auto_launch_ollama: bool = False
     ollama_binary_path: Optional[str] = None
     max_rework_iterations: int = 2
@@ -312,6 +343,8 @@ class ExecutionPolicyConfig(BaseModel):
     model_config = ConfigDict(use_enum_values=True)
     profile: ExecutionProfile = ExecutionProfile.WEB_ONLY
     local_llm_enabled: bool = True
+    local_llm_profile: str = "auto"
+    local_llm_eco_num_ctx: int = DEFAULT_ECO_NUM_CTX
     auto_select_hybrid: bool = False
     explicit_web_only: bool = False
     cross_provider_fallback: bool = False
@@ -784,12 +817,40 @@ def get_user_settings_path() -> Path:
     return get_data_dir() / "user_settings.json"
 
 
+def _sync_local_llm_settings(cfg: "AppConfig") -> None:
+    """Keeps local_llm_enabled, local_llm_profile, and local_llm_eco_num_ctx synchronized."""
+    if getattr(cfg.policies, "local_llm_enabled", True) is False or getattr(cfg.execution, "local_llm_enabled", True) is False:
+        cfg.policies.local_llm_enabled = False
+        cfg.execution.local_llm_enabled = False
+    else:
+        cfg.policies.local_llm_enabled = True
+        cfg.execution.local_llm_enabled = True
+
+    ex_prof = normalize_local_llm_profile(getattr(cfg.execution, "local_llm_profile", "auto"))
+    pol_prof = normalize_local_llm_profile(getattr(cfg.policies, "local_llm_profile", "auto"))
+    eff_prof = ex_prof if ex_prof != "auto" else pol_prof
+    cfg.execution.local_llm_profile = eff_prof
+    cfg.policies.local_llm_profile = eff_prof
+
+    ex_ctx = normalize_local_llm_eco_num_ctx(getattr(cfg.execution, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX))
+    pol_ctx = normalize_local_llm_eco_num_ctx(getattr(cfg.policies, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX))
+    eff_ctx = ex_ctx if ex_ctx != DEFAULT_ECO_NUM_CTX else pol_ctx
+    cfg.execution.local_llm_eco_num_ctx = eff_ctx
+    cfg.policies.local_llm_eco_num_ctx = eff_ctx
+
+
 def _extract_user_settings_snapshot(cfg: AppConfig) -> Dict[str, Any]:
     exec_prof = getattr(cfg.execution, "profile", ExecutionProfile.WEB_ONLY)
     exec_prof_str = getattr(exec_prof, "value", str(exec_prof))
     local_enabled = bool(
         getattr(cfg.execution, "local_llm_enabled", True)
         and getattr(cfg.policies, "local_llm_enabled", True)
+    )
+    local_profile = normalize_local_llm_profile(
+        getattr(cfg.execution, "local_llm_profile", getattr(cfg.policies, "local_llm_profile", "auto"))
+    )
+    eco_num_ctx = normalize_local_llm_eco_num_ctx(
+        getattr(cfg.execution, "local_llm_eco_num_ctx", getattr(cfg.policies, "local_llm_eco_num_ctx", DEFAULT_ECO_NUM_CTX))
     )
     return {
         "server": {
@@ -798,6 +859,8 @@ def _extract_user_settings_snapshot(cfg: AppConfig) -> Dict[str, Any]:
         },
         "local_llm": {
             "enabled": local_enabled,
+            "profile": local_profile,
+            "eco_num_ctx": eco_num_ctx,
             "auto_launch_ollama": bool(getattr(cfg.policies, "auto_launch_ollama", False)),
         },
         "logging": {
@@ -812,6 +875,8 @@ def _extract_user_settings_snapshot(cfg: AppConfig) -> Dict[str, Any]:
         "execution": {
             "profile": exec_prof_str,
             "local_llm_enabled": local_enabled,
+            "local_llm_profile": local_profile,
+            "local_llm_eco_num_ctx": eco_num_ctx,
             "web_sessions_jsonl_enabled": bool(getattr(cfg.execution, "web_sessions_jsonl_enabled", False)),
             "log_full_sessions": bool(getattr(cfg.execution, "log_full_sessions", False)),
         },
@@ -895,6 +960,14 @@ def _apply_user_settings_dict(cfg: AppConfig, data: Dict[str, Any]) -> None:
         if "local_llm_enabled" in ex_sec:
             cfg.execution.local_llm_enabled = bool(ex_sec["local_llm_enabled"])
             cfg.policies.local_llm_enabled = bool(ex_sec["local_llm_enabled"])
+        if "local_llm_profile" in ex_sec:
+            prof_val = normalize_local_llm_profile(ex_sec["local_llm_profile"])
+            cfg.execution.local_llm_profile = prof_val
+            cfg.policies.local_llm_profile = prof_val
+        if "local_llm_eco_num_ctx" in ex_sec:
+            ctx_val = normalize_local_llm_eco_num_ctx(ex_sec["local_llm_eco_num_ctx"])
+            cfg.execution.local_llm_eco_num_ctx = ctx_val
+            cfg.policies.local_llm_eco_num_ctx = ctx_val
         if "web_sessions_jsonl_enabled" in ex_sec:
             cfg.execution.web_sessions_jsonl_enabled = bool(ex_sec["web_sessions_jsonl_enabled"])
         if "log_full_sessions" in ex_sec:
@@ -926,6 +999,14 @@ def _apply_user_settings_dict(cfg: AppConfig, data: Dict[str, Any]) -> None:
         for sfield in ("active_model", "architect_model", "executor_model", "reviewer_model"):
             if sfield in pol_sec and isinstance(pol_sec[sfield], str) and pol_sec[sfield].strip():
                 setattr(cfg.policies, sfield, pol_sec[sfield].strip())
+        if "local_llm_profile" in pol_sec:
+            prof_val = normalize_local_llm_profile(pol_sec["local_llm_profile"])
+            cfg.policies.local_llm_profile = prof_val
+            cfg.execution.local_llm_profile = prof_val
+        if "local_llm_eco_num_ctx" in pol_sec:
+            ctx_val = normalize_local_llm_eco_num_ctx(pol_sec["local_llm_eco_num_ctx"])
+            cfg.policies.local_llm_eco_num_ctx = ctx_val
+            cfg.execution.local_llm_eco_num_ctx = ctx_val
 
     llm_sec = data.get("local_llm")
     if isinstance(llm_sec, dict):
@@ -933,6 +1014,14 @@ def _apply_user_settings_dict(cfg: AppConfig, data: Dict[str, Any]) -> None:
             val = bool(llm_sec["enabled"])
             cfg.execution.local_llm_enabled = val
             cfg.policies.local_llm_enabled = val
+        if "profile" in llm_sec:
+            prof_val = normalize_local_llm_profile(llm_sec["profile"])
+            cfg.execution.local_llm_profile = prof_val
+            cfg.policies.local_llm_profile = prof_val
+        if "eco_num_ctx" in llm_sec:
+            ctx_val = normalize_local_llm_eco_num_ctx(llm_sec["eco_num_ctx"])
+            cfg.execution.local_llm_eco_num_ctx = ctx_val
+            cfg.policies.local_llm_eco_num_ctx = ctx_val
         if "auto_launch_ollama" in llm_sec:
             cfg.policies.auto_launch_ollama = bool(llm_sec["auto_launch_ollama"])
 
@@ -1021,13 +1110,8 @@ def load_config() -> AppConfig:
             except Exception as e:
                 print(f"[WARN] Error loading {settings_path}: {e}")
 
-    # Keep local_llm_enabled synchronized between policies and execution
-    if getattr(cfg.policies, "local_llm_enabled", True) is False or getattr(cfg.execution, "local_llm_enabled", True) is False:
-        cfg.policies.local_llm_enabled = False
-        cfg.execution.local_llm_enabled = False
-    else:
-        cfg.policies.local_llm_enabled = True
-        cfg.execution.local_llm_enabled = True
+    # Keep local_llm_* settings synchronized between policies and execution
+    _sync_local_llm_settings(cfg)
 
     _sync_ide_integrations(cfg)
 
@@ -1064,13 +1148,8 @@ def load_config() -> AppConfig:
 
 def save_config(cfg: AppConfig) -> bool:
     """Atomically writes AppConfig to config.yaml and persists user_settings.json into Data Dir."""
-    # Keep local_llm_enabled synchronized before writing
-    if getattr(cfg.policies, "local_llm_enabled", True) is False or getattr(cfg.execution, "local_llm_enabled", True) is False:
-        cfg.policies.local_llm_enabled = False
-        cfg.execution.local_llm_enabled = False
-    else:
-        cfg.policies.local_llm_enabled = True
-        cfg.execution.local_llm_enabled = True
+    # Keep local_llm_* settings synchronized before writing
+    _sync_local_llm_settings(cfg)
 
     _sync_ide_integrations(cfg)
 

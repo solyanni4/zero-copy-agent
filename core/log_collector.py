@@ -190,6 +190,7 @@ class LogRingBuffer:
             "level": lvl,
             "logger": logger_name,
             "message": message,
+            **({"meta": dict(raw["meta"])} if isinstance(raw.get("meta"), dict) and raw.get("meta") else {}),
         }
 
     def _load_state_locked(self) -> None:
@@ -366,6 +367,7 @@ class LogRingBuffer:
         message: str,
         logger_name: str = "",
         ts: Optional[float] = None,
+        meta: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         now_ts = float(ts) if ts is not None else time.time()
         dt = datetime.fromtimestamp(now_ts)
@@ -385,6 +387,8 @@ class LogRingBuffer:
                 "logger": logger_name or norm_source,
                 "message": clean_msg,
             }
+            if isinstance(meta, dict) and meta:
+                entry["meta"] = dict(meta)
             self._entries.append(entry)
             self._append_disk_locked(entry)
             return entry
@@ -590,13 +594,19 @@ def install_log_handler() -> None:
         pass
 
 
-def log_local_llm(level: str, message: str, logger_name: str = "ollama") -> Dict[str, Any]:
+def log_local_llm(
+    level: str,
+    message: str,
+    logger_name: str = "ollama",
+    meta: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """Records a structured Local LLM (Ollama) telemetry event into the ring buffer."""
     return log_buffer.append(
         source="local_llm",
         level=level,
         message=message,
         logger_name=logger_name,
+        meta=meta,
     )
 
 
@@ -678,15 +688,28 @@ def read_ollama_server_log_tail(
 
 async def fetch_ollama_runtime_status(base_url: str = "http://127.0.0.1:11434") -> Dict[str, Any]:
     """Queries Ollama /api/ps (VRAM loaded models) and /api/tags (installed models)."""
+    from core.config import config as app_cfg, is_provider_enabled_by_policy, normalize_local_llm_profile
+    from core.drivers.ollama import analyze_ollama_ps_placement, detect_memory_architecture
+
     clean_base = (base_url or "http://127.0.0.1:11434").rstrip("/")
+    if clean_base.lower().endswith("/v1"):
+        clean_base = clean_base[:-3].rstrip("/")
+    local_profile = normalize_local_llm_profile(
+        getattr(getattr(app_cfg, "execution", None), "local_llm_profile", None)
+        or getattr(getattr(app_cfg, "policies", None), "local_llm_profile", "auto")
+    )
+    mem_arch = detect_memory_architecture()
     result: Dict[str, Any] = {
         "online": False,
         "base_url": clean_base,
         "loaded_models": [],
         "installed_models": [],
         "vram_active": False,
+        "local_llm_profile": local_profile,
+        "memory_architecture": mem_arch,
+        "placement": None,
+        "placement_hint": None,
     }
-    from core.config import config as app_cfg, is_provider_enabled_by_policy
     ollama_ok, ollama_reason = is_provider_enabled_by_policy(provider="ollama", auth_type="local", policy=app_cfg.execution)
     if not ollama_ok:
         result["disabled_by_policy"] = True
@@ -696,7 +719,9 @@ async def fetch_ollama_runtime_status(base_url: str = "http://127.0.0.1:11434") 
     try:
         ps_url = f"{clean_base}/api/ps"
         tags_url = f"{clean_base}/api/tags"
-        kwargs = build_httpx_client_kwargs("direct", ps_url, 2.0)
+        kwargs = build_httpx_client_kwargs("direct", ps_url, 1.5)
+        if any(h in clean_base for h in ("127.0.0.1", "localhost", "::1", "0.0.0.0")):
+            kwargs["trust_env"] = False
         async with httpx.AsyncClient(**kwargs) as client:
             ps_resp = await client.get(ps_url)
             if ps_resp.status_code == 200:
@@ -705,13 +730,29 @@ async def fetch_ollama_runtime_status(base_url: str = "http://127.0.0.1:11434") 
                 loaded = []
                 for m in ps_data.get("models", []) or []:
                     if isinstance(m, dict) and m.get("name"):
+                        pl = analyze_ollama_ps_placement(
+                            ps_data,
+                            model_name=str(m.get("name")),
+                            profile=local_profile,
+                        )
                         loaded.append({
                             "name": m.get("name"),
-                            "size_vram": m.get("size_vram", 0),
-                            "size": m.get("size", 0),
+                            "size_vram": pl.get("size_vram", m.get("size_vram", 0)),
+                            "size": pl.get("size", m.get("size", 0)),
+                            "vram_ratio": pl.get("vram_ratio"),
+                            "ram_ratio": pl.get("ram_ratio"),
+                            "placement": pl.get("placement"),
+                            "status_label": pl.get("status_label"),
+                            "unified_memory": bool(pl.get("unified_memory")),
+                            "hint": pl.get("hint"),
                         })
                 result["loaded_models"] = loaded
                 result["vram_active"] = len(loaded) > 0
+                if loaded:
+                    result["placement"] = loaded[0]
+                    hints = [str(item["hint"]) for item in loaded if item.get("hint")]
+                    if hints:
+                        result["placement_hint"] = hints[0]
 
             tags_resp = await client.get(tags_url)
             if tags_resp.status_code == 200:

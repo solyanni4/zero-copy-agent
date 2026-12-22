@@ -182,6 +182,7 @@ class WebSessionInspector:
         error: Optional[str] = None,
         extracted_files: Optional[List[str]] = None,
         tokens: Optional[int] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> None:
         raw_resp = str(response_text or "")
         capture_now = self._is_full_logging_enabled()
@@ -207,6 +208,17 @@ class WebSessionInspector:
                     pass
             if extracted_files is not None:
                 entry["extracted_files"] = [str(f) for f in extracted_files]
+            if isinstance(metadata, dict):
+                for key in (
+                    "vram_placement",
+                    "vram_placement_label",
+                    "vram_ratio",
+                    "tok_per_sec",
+                    "placement_hint",
+                    "local_llm_profile",
+                ):
+                    if key in metadata and metadata[key] is not None:
+                        entry[key] = metadata[key]
             entry["error"] = str(error) if error else None
             snapshot = dict(entry)
         self._maybe_write_jsonl(snapshot)
@@ -387,6 +399,12 @@ class WebSessionInspector:
                 "prompt_preview": (e["prompt_text"] or "")[:160],
                 "response_preview": (e["response_text"] or "")[:160],
                 "extracted_files": list(e.get("extracted_files") or []),
+                "vram_placement": e.get("vram_placement"),
+                "vram_placement_label": e.get("vram_placement_label"),
+                "vram_ratio": e.get("vram_ratio"),
+                "tok_per_sec": e.get("tok_per_sec"),
+                "placement_hint": e.get("placement_hint"),
+                "local_llm_profile": e.get("local_llm_profile"),
                 "error": e["error"],
             })
             if len(out) >= limit:
@@ -724,6 +742,82 @@ class BrowserSessionEngine:
                 await browser.close()
         except Exception as exc:
             return False, f"Isolated Chrome (CDP) ошибка: {exc}"
+
+    async def discover_web_models(
+        self,
+        cdp_url: Optional[str] = None,
+        providers: Optional[List[str]] = None,
+        account_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Reads live available model lists from authenticated CDP tabs (gemini-web / aistudio-web),
+        saves them into Data Dir `discovered_web_models.json`, and never overwrites QuotaMesh cooldowns.
+        """
+        from core.browser_launcher import browser_launcher
+        from core.model_catalog import save_discovered_web_models
+
+        target_cdp = cdp_url or browser_launcher.get_cdp_url()
+        if not target_cdp or not await asyncio.to_thread(browser_launcher.is_cdp_ready, 2.0):
+            return {
+                "ok": False,
+                "discovered": [],
+                "channels": {},
+                "errors": ["Isolated Chrome (CDP) не отвечает"],
+            }
+
+        target_provs = list(providers or ["gemini", "aistudio-web"])
+        channels_found: Dict[str, List[str]] = {}
+        all_found: List[str] = []
+        errors: List[str] = []
+
+        browser_launcher.touch_activity()
+        try:
+            await self._ensure_playwright()
+            browser = await self.playwright.chromium.connect_over_cdp(target_cdp)
+            try:
+                ctx = browser.contexts[0] if browser.contexts else None
+                if ctx is None:
+                    return {
+                        "ok": False,
+                        "discovered": [],
+                        "channels": {},
+                        "errors": ["Нет открытого контекста CDP Chrome"],
+                    }
+                for prov in target_provs:
+                    ch_key = "aistudio-web" if prov in ("aistudio-web", "aistudio", "aistudio_web") else "gemini-web"
+                    target_url = (
+                        "https://aistudio.google.com/prompts/new_chat"
+                        if ch_key == "aistudio-web"
+                        else "https://gemini.google.com/app"
+                    )
+                    try:
+                        page = await self._get_or_open_cdp_tab(ctx, prov, target_url)
+                        driver = self._create_driver_for_provider(prov, page)
+                        if not hasattr(driver, "list_available_models"):
+                            continue
+                        is_auth = await driver.is_authenticated()
+                        if not is_auth:
+                            errors.append(f"{ch_key}: требуется авторизация")
+                            continue
+                        raw_models = await driver.list_available_models()
+                        saved, _ = save_discovered_web_models(ch_key, raw_models, account_id=account_id)
+                        channels_found[ch_key] = saved
+                        for m in saved:
+                            if m not in all_found:
+                                all_found.append(m)
+                    except Exception as exc:
+                        errors.append(f"{ch_key}: {exc}")
+            finally:
+                await browser.close()
+        except Exception as exc:
+            errors.append(str(exc))
+
+        return {
+            "ok": bool(all_found),
+            "discovered": all_found,
+            "channels": channels_found,
+            "errors": errors,
+        }
 
     async def _execute_cdp_query(
         self,

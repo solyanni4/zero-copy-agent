@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "zero-copy-agent Browser Bridge",
-  "version": "1.5.1",
+  "version": "1.6.1",
   "description": "Cross-browser Bridge for zero-copy-agent (Chrome, Edge, Yandex, Brave, Vivaldi, Opera).",
   "permissions": [
     "tabs",

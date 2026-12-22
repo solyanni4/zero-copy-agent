@@ -448,6 +448,34 @@ class ModelRegistry:
             ("claude-3-7-sonnet", "claude"),
             ("claude-pro", "claude"),
         ]
+        # Merge dynamic CDP-discovered web models & hot-patch catalog entries (never overwriting QuotaMesh)
+        try:
+            from core.model_catalog import (
+                get_discovered_web_models,
+                is_model_blocked_dynamic,
+                load_effective_catalog,
+            )
+
+            existing_known = {k[0] for k in known_browser_catalog}
+            disc_web = get_discovered_web_models()
+            for d_mid in disc_web:
+                if d_mid and is_chat_routable_model(d_mid) and not is_model_blocked_dynamic(d_mid):
+                    if browser_h and browser_h.connected:
+                        active_browser_models.add(d_mid)
+                    if d_mid not in existing_known:
+                        known_browser_catalog.append((d_mid, "gemini"))
+                        existing_known.add(d_mid)
+            cat_data = load_effective_catalog()
+            for c_mid, c_meta in (cat_data.get("models") or {}).items():
+                if not isinstance(c_meta, dict) or c_meta.get("blocked_paid"):
+                    continue
+                c_prov = str(c_meta.get("provider") or "gemini").strip().lower()
+                if c_prov == "gemini" and is_chat_routable_model(c_mid) and not is_model_blocked_dynamic(c_mid):
+                    if c_mid not in existing_known:
+                        known_browser_catalog.append((c_mid, c_prov))
+                        existing_known.add(c_mid)
+        except Exception:
+            pass
 
         # Connected custom/API/session models first (preserving user-configured provider metadata)
         seen_custom: Set[str] = set()

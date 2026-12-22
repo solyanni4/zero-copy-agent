@@ -249,7 +249,7 @@ def test_v121_release_defaults_and_inspector_50():
     from core.pipeline import _should_trigger_web_search
     from core.version import __version__
 
-    assert __version__ == "1.5.1"
+    assert __version__ == "1.6.1"
     assert ExecutionPolicyConfig().profile == ExecutionProfile.WEB_ONLY
 
     assert _should_trigger_web_search("batch_parse_error: === FILE: app.js === missing") is False

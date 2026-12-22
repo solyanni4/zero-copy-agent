@@ -300,3 +300,50 @@ class GeminiDriver(BaseDriver):
     async def _extract_last_response(self) -> str:
         _, text = await self._snapshot_response_state()
         return text
+
+    async def list_available_models(self):
+        """Reads visible model switcher items on gemini.google.com without changing current selection."""
+        if not self.page:
+            return []
+        from core.model_catalog import normalize_web_model_label
+
+        found = []
+        seen = set()
+        try:
+            btn = await self.page.query_selector(
+                'button[data-test-id*="bard-mode-menu-button"], bard-mode-switcher button, button[aria-label*="model" i], button[aria-label*="модел" i]'
+            )
+            if not btn:
+                return []
+            try:
+                await btn.click(timeout=3000)
+            except TypeError:
+                await btn.click()
+            await asyncio.sleep(0.25)
+            raw_items = await self.page.evaluate(
+                """() => {
+                    const out = [];
+                    const sels = ['[role="menuitem"]', '[role="menuitemradio"]', '[role="option"]', '.mat-mdc-menu-item', 'button[data-test-id*="mode"]'];
+                    for (const s of sels) {
+                        for (const el of document.querySelectorAll(s)) {
+                            if (el.getAttribute('aria-disabled') === 'true' || el.hasAttribute('disabled')) continue;
+                            const txt = (el.innerText || el.getAttribute('aria-label') || '').trim();
+                            if (txt) out.push(txt);
+                        }
+                    }
+                    return out;
+                }"""
+            )
+            try:
+                if hasattr(self.page, "keyboard") and self.page.keyboard:
+                    await self.page.keyboard.press("Escape")
+            except Exception:
+                pass
+            for raw in raw_items or []:
+                norm = normalize_web_model_label(str(raw))
+                if norm and norm not in seen:
+                    seen.add(norm)
+                    found.append(norm)
+        except Exception:
+            pass
+        return found
