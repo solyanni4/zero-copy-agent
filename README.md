@@ -1,17 +1,19 @@
 <div align="center">
 
-<img src="desktop/assets/logo.png" width="300" alt="Zero-Copy Agent Logo" /><br/>
+<img src="desktop/assets/logo.png" width="220" alt="Zero-Copy Agent Logo" /><br/>
 
 # Zero-Copy Agent
 
-### Локальный шлюз и оркестратор нейросетей для разработки кода. Соединяет Antigravity, твою видеокарту и веб-сессию Google в одном окне, экономит квоты и проверяет код до записи в проект.
+### Локальный MCP-роутер для Antigravity (Windows): отдаёт рутину на видеокарту (Ollama), а сложный код — в AI Studio / Gemini Web, с проверкой синтаксиса и живым `diff`.
 
-[![Release: v1.6.1](https://img.shields.io/badge/Release-v1.6.1-blue.svg)](https://github.com/solyanni4/zero-copy-agent/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![API: OpenAI + MCP](https://img.shields.io/badge/API-OpenAI%20%2B%20MCP-orange.svg)](docs/USER_GUIDE.md)
-[![Ollama: Local GPU](https://img.shields.io/badge/Ollama-Local%20GPU-black?logo=ollama)](docs/USER_GUIDE.md)
+[![Download v1.6.1 (.exe)](https://img.shields.io/badge/⬇_Download_v1.6.1-zero--copy--agent.exe-2563EB?style=for-the-badge)](https://github.com/solyanni4/zero-copy-agent/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=for-the-badge)](https://opensource.org/licenses/MIT)
 
-**Русская версия** • [Подробная инструкция со схемами](docs/USER_GUIDE.md) • [Dashboard (локально)](http://127.0.0.1:8000/)
+**[Скачать zero-copy-agent.exe (Releases)](https://github.com/solyanni4/zero-copy-agent/releases/latest)** • [Инструкция со схемами](docs/USER_GUIDE.md) • [Dashboard (локально)](http://127.0.0.1:8000/)
+
+<br/>
+
+<img src="docs/images/routing_architecture.jpg" width="880" alt="Zero-Copy Agent routing overview" />
 
 </div>
 
@@ -27,8 +29,6 @@
 - отправляет архитектуру и сложную логику в твою браузерную сессию **Google AI Studio** или **Gemini Web**;
 - прогоняет готовый код через локальный **Hard Gate** (проверка синтаксиса, импортов и `importmap`) до того, как файлы попадут в проект;
 - показывает на **Dashboard**, какая модель взяла шаг, что именно ушло в запрос, что вернулось в ответе и какие файлы созданы или изменены.
-
-![Схема маршрутизации задач zero-copy-agent v1.6.1](docs/images/routing_architecture.jpg)
 
 ---
 
